@@ -13,6 +13,7 @@
 #include <QSpinBox>
 #include <QDoubleSpinBox>
 #include <QComboBox>
+#include <QStandardItemModel>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
@@ -480,7 +481,10 @@ bool ParamTableWidget::collectForCalculation(TransformerParams &params, CalcInpu
         return false;
     }
     if (!hasValidSteelGrade()) {
-        error = QStringLiteral("请选择数据库已收录的硅钢片牌号，未收录牌号不能用于计算。");
+        const QString grade = selectedSteelGrade();
+        error = DesignDatabase::enterpriseSteelData(grade).isEmpty()
+            ? QStringLiteral("请选择数据库已收录的硅钢片牌号。")
+            : QStringLiteral("企业牌号 %1 的工艺系数、单价或励磁容量数据待补，暂不能整机计算。").arg(grade);
         return false;
     }
     if (m_wireFormCombo && m_wireFormCombo->currentData().toBool()) {
@@ -503,6 +507,8 @@ bool ParamTableWidget::collectForCalculation(TransformerParams &params, CalcInpu
     }
     for (auto it = m_inputRefs.constBegin(); it != m_inputRefs.constEnd(); ++it) {
         const auto *cell = item(it->first, it->second);
+        if (it.key() == QStringLiteral("yokePiece1Stack")
+                && m_yokePiece1ModeCombo && m_yokePiece1ModeCombo->currentData().toBool()) continue;
         error = boundInputError(it.key(), cell ? cell->text() : QString());
         if (!error.isEmpty()) return false;
     }
@@ -537,7 +543,14 @@ bool ParamTableWidget::collectForCalculation(TransformerParams &params, CalcInpu
         error = ductError;
         return false;
     }
-    if (collectedInput.coreLossCraftCoef <= 0.0 || collectedInput.yokeLossCraftCoef <= 0.0) {
+    const auto steelMaterial = DesignDatabase::enterpriseSteelMaterial(collectedInput.steelGrade,
+        collectedInput.useBaowuSteel ? DesignDatabase::SteelSupplier::BaowuShougang
+                                    : DesignDatabase::SteelSupplier::Private, collectedInput.capacity_kVA);
+    if (steelMaterial && !steelMaterial->craftFactor) {
+        error = QStringLiteral("当前牌号所选厂家的工艺系数未覆盖 %1 kVA。").arg(collectedInput.capacity_kVA);
+        return false;
+    }
+    if (!steelMaterial && (collectedInput.coreLossCraftCoef <= 0.0 || collectedInput.yokeLossCraftCoef <= 0.0)) {
         error = QStringLiteral("心柱和铁轭铁损工艺系数必须是大于零的有效数值。");
         return false;
     }
@@ -610,17 +623,20 @@ void ParamTableWidget::updateSteelThickness()
     if (!thicknessItem) {
         return;
     }
-    const double value = hasValidSteelGrade()
-        ? CalcInput::thicknessFromSteelGrade(selectedSteelGrade()) : 0.0;
+    const QString grade = selectedSteelGrade();
+    const bool enterprise = !DesignDatabase::enterpriseSteelData(grade).isEmpty();
+    const double value = enterprise || hasValidSteelGrade() ? CalcInput::thicknessFromSteelGrade(grade) : 0.0;
     const QSignalBlocker blocker(this);
     thicknessItem->setText(value > 0.0 ? QString::number(value) : QString());
     if (m_steelCurveRangeRow >= 0) {
         double minT = 0.0, maxT = 0.0;
-        const bool available = DesignDatabase::instance().steelCurveRange(selectedSteelGrade(), minT, maxT);
+        const bool available = DesignDatabase::instance().steelMagnetizationRange(grade, minT, maxT);
         item(m_steelCurveRangeRow, 2)->setText(available ? QString::number(minT, 'g', 12) : QStringLiteral("无有效数据"));
         item(m_steelCurveRangeRow, 4)->setText(available ? QString::number(maxT, 'g', 12) : QStringLiteral("无有效数据"));
-        item(m_steelCurveRangeRow, 5)->setText(QStringLiteral("含端点；越界禁止计算"));
-        const QString note = QStringLiteral("内置牌号曲线的数据范围，不是材料保证值。按实际查表磁密检查心柱铁损、铁轭铁损及磁化容量；不外推、不取端点替代。");
+        item(m_steelCurveRangeRow, 5)->setText(enterprise && !hasValidSteelGrade()
+            ? QStringLiteral("整机材料资料待补") : QStringLiteral("励磁容量范围，含端点"));
+        const QString note = enterprise ? QStringLiteral("企业励磁容量 VA/kg 按设计磁密查表。单位铁损 W/kg 另按实际磁密查表。")
+            : QStringLiteral("原有牌号性能曲线范围。");
         item(m_steelCurveRangeRow, 2)->setToolTip(note);
         item(m_steelCurveRangeRow, 4)->setToolTip(note);
         item(m_steelCurveRangeRow, 5)->setToolTip(note);
@@ -628,6 +644,55 @@ void ParamTableWidget::updateSteelThickness()
     updateYokePiece1();
     updateLvTurnsRecommendation();
     scheduleDesignCore();
+}
+
+void ParamTableWidget::updateEnterpriseSteelDefaults()
+{
+    if (m_loading || !m_steelSupplierCombo) return;
+    const auto grade = selectedSteelGrade();
+    const bool baowuAvailable = DesignDatabase::baowuSteelAvailable(grade);
+    const auto gradeData = DesignDatabase::enterpriseSteelData(grade);
+    const bool supplierAvailable = gradeData.contains(QStringLiteral("private"));
+    {
+        const QSignalBlocker supplierBlocker(m_steelSupplierCombo);
+        auto *model = qobject_cast<QStandardItemModel *>(m_steelSupplierCombo->model());
+        model->item(1)->setEnabled(baowuAvailable);
+        m_steelSupplierCombo->setItemText(0, supplierAvailable ? QStringLiteral("民营")
+            : gradeData.isEmpty() ? QStringLiteral("原内置") : QStringLiteral("待补资料"));
+        m_steelSupplierCombo->setEnabled(supplierAvailable);
+        if (!baowuAvailable) m_steelSupplierCombo->setCurrentIndex(0);
+    }
+    const bool baowu = m_steelSupplierCombo->currentData().toBool();
+    const auto material = DesignDatabase::enterpriseSteelMaterial(
+        grade, baowu ? DesignDatabase::SteelSupplier::BaowuShougang
+                    : DesignDatabase::SteelSupplier::Private, m_modelCapacity_kVA);
+    const QSignalBlocker blocker(this);
+    const auto update = [&](const QString &key, std::optional<double> value) {
+        const auto address = m_inputRefs.value(key, {-1, -1});
+        auto *cell = item(address.first, address.second);
+        if (!cell) return;
+        const auto flags = cell->flags();
+        if (material) {
+            if (flags.testFlag(Qt::ItemIsEditable)) cell->setData(Qt::UserRole, cell->text());
+            cell->setFlags(flags & ~Qt::ItemIsEditable);
+            cell->setText(value ? QString::number(*value, 'g', 12) : QStringLiteral("该容量无数据"));
+            cell->setToolTip(QStringLiteral("按企业硅钢表自动取值。"));
+        } else if (cell->data(Qt::UserRole).isValid()) {
+            cell->setText(cell->data(Qt::UserRole).toString());
+            cell->setData(Qt::UserRole, {});
+            cell->setFlags(flags | Qt::ItemIsEditable);
+            cell->setToolTip({});
+        }
+    };
+    update(QStringLiteral("stackFactor"), material ? std::optional<double>(material->stackFactor) : std::nullopt);
+    update(QStringLiteral("coreLossCraftCoef"), material ? material->craftFactor : std::nullopt);
+    update(QStringLiteral("yokeLossCraftCoef"), material ? material->craftFactor : std::nullopt);
+    const auto price = m_inputRefs.value(QStringLiteral("defaultSteelPrice"), {-1, -1});
+    if (auto *cell = item(price.first, price.second)) {
+        cell->setText(material ? QString::number(material->pricePerKg, 'f', 2)
+            : gradeData.isEmpty() ? QStringLiteral("17.00") : QStringLiteral("待补资料"));
+        cell->setToolTip(QStringLiteral("厂家默认单价，若寻优时设了手动报价则优先采用手动报价。"));
+    }
 }
 
 // 型号/容量联动：查 GB 20052-2024 叠铁芯标准值，覆盖空载/负载/总损耗标准值单元格，
@@ -737,6 +802,7 @@ void ParamTableWidget::applyModelLinkage()
 {
     updateTestVoltageHints();
     if (m_loading) return;
+    updateEnterpriseSteelDefaults();
     if (m_modelSeries.isEmpty() || m_modelCapacity_kVA <= 0.0) {
         refreshStandardSelectorTip();
         return;
@@ -862,7 +928,7 @@ void ParamTableWidget::addLaminationPreview(int &row)
     m_laminationStatus->setWordWrap(true);
     m_laminationStatus->setFixedHeight(72);
     layout->addWidget(m_laminationStatus);
-    m_laminationTable = new QTableWidget(15, 5, body);
+    m_laminationTable = new QTableWidget(displayedCoreStages, 5, body);
     m_laminationTable->setHorizontalHeaderLabels({QStringLiteral("原单位置"), QStringLiteral("片宽(mm)"),
         QStringLiteral("几何半叠厚(mm)"), QStringLiteral("圆弧累计(mm)"), QStringLiteral("用途说明")});
     m_laminationTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -873,15 +939,19 @@ void ParamTableWidget::addLaminationPreview(int &row)
     m_laminationTable->setStyleSheet(QStringLiteral("QTableWidget { background:#FFFFFF; alternate-background-color:#F2F7F3; gridline-color:#D3DDD6; color:#24362B; } QHeaderView::section { background:#DCEEDF; color:#24362B; padding:3px; border:1px solid #D3DDD6; }"));
     const QStringList mainColumns = {"G", "H", "I", "J", "K", "L", "M", "N", "O", "Q", "S"};
     const QStringList supplements = {"F", "G", "H", "I"};
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < displayedCoreStages; ++i) {
+        const bool reserved = i >= mainColumns.size() + supplements.size();
         const QString location = i < 11 ? mainColumns[i] + QStringLiteral("17/18")
-                                       : supplements[i - 11] + QStringLiteral("19/20");
+            : reserved ? QStringLiteral("第%1级").arg(i + 1)
+                       : supplements[i - 11] + QStringLiteral("19/20");
         for (int col = 0; col < 5; ++col) {
             auto *cell = new QTableWidgetItem(col == 0 ? location : col == 4
-                ? (i < 11 ? QStringLiteral("主叠积几何") : QStringLiteral("补充片几何，非手工实际值")) : QStringLiteral("—"));
+                ? (i < 11 ? QStringLiteral("主叠积几何") : reserved ? QStringLiteral("预留")
+                    : QStringLiteral("补充片几何，非手工实际值")) : QStringLiteral("—"));
             cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
             cell->setTextAlignment(col >= 1 && col <= 3 ? Qt::AlignRight | Qt::AlignVCenter : Qt::AlignLeft | Qt::AlignVCenter);
-            cell->setToolTip(QStringLiteral("几何半叠厚逐级取整；累计仅含圆弧部分，不含长圆中心矩形，不是Sheet1片数取整后的实际叠厚。"));
+            cell->setToolTip(reserved ? QStringLiteral("预留级暂无几何计算结果。")
+                : QStringLiteral("几何半叠厚逐级取整；累计仅含圆弧部分，不含长圆中心矩形，不是Sheet1片数取整后的实际叠厚。"));
             m_laminationTable->setItem(i, col, cell);
         }
     }
@@ -1354,6 +1424,7 @@ void ParamTableWidget::loadParamsForConfig(const TransformerParams &params, cons
     m_tapMinusSpin = nullptr;
     m_tapStepSpin = nullptr;
     m_steelGradeCombo = nullptr;
+    m_steelSupplierCombo = nullptr;
     m_steelCurveRangeRow = -1;
     m_hvMaterialCombo = nullptr;
     m_lvMaterialCombo = nullptr;
@@ -1642,32 +1713,30 @@ void ParamTableWidget::loadParamsForConfig(const TransformerParams &params, cons
                 "椭圆角(°)", QString::number(input.ellipseAngle_deg),
                 "coreStraight", "ellipseAngle");
     addInputRow(row++, "硅钢片牌号", QString(),
-                "硅钢片厚(mm)", QString(), {}, "steelThickness");
+                "厂家", QString(), {}, {});
     auto *gradeItem = item(row - 1, 2);
     gradeItem->setFlags(gradeItem->flags() & ~Qt::ItemIsEditable);
-    auto *thicknessItem = item(row - 1, 4);
-    thicknessItem->setFlags(thicknessItem->flags() & ~Qt::ItemIsEditable);
-    thicknessItem->setToolTip(QStringLiteral("由硅钢片牌号前两位自动计算"));
     m_steelGradeCombo = new QComboBox(this);
+    m_steelGradeCombo->setObjectName(QStringLiteral("steelGradeCombo"));
     const QString currentGrade = input.steelGrade.trimmed();
+    const QString currentCanonicalGrade = CalcInput::canonicalSteelGrade(currentGrade);
     DesignDatabase &db = DesignDatabase::instance();
     const bool loaded = db.isLoaded() || db.load();
     int selectedIndex = -1;
     if (loaded) {
-        for (const SteelCurve &curve : db.steelCurves()) {
-            if (CalcInput::thicknessFromSteelGrade(curve.grade) <= 0.0) {
-                continue;
-            }
+        for (const auto &grade : db.steelGradeChoices()) {
             const int index = m_steelGradeCombo->count();
-            m_steelGradeCombo->addItem(curve.grade, curve.grade);
-            if (curve.grade.compare(currentGrade, Qt::CaseInsensitive) == 0) {
-                selectedIndex = index;
-            }
+            const bool current = grade == currentCanonicalGrade;
+            m_steelGradeCombo->addItem(grade, current ? currentGrade : grade);
+            if (current) selectedIndex = index;
+            if (!db.steelGradeExists(grade))
+                m_steelGradeCombo->setItemData(index, QStringLiteral("工艺或励磁数据待补，暂不能整机计算"), Qt::ToolTipRole);
         }
     }
     if (selectedIndex < 0) {
         const QString label = !loaded ? QStringLiteral("牌号数据加载失败")
             : currentGrade.isEmpty() ? QStringLiteral("请选择硅钢片牌号")
+            : db.steelGradeExists(currentGrade) ? QStringLiteral("历史：%1").arg(currentGrade)
             : QStringLiteral("未收录：%1").arg(currentGrade);
         m_steelGradeCombo->insertItem(0, label, currentGrade);
         selectedIndex = 0;
@@ -1678,8 +1747,25 @@ void ParamTableWidget::loadParamsForConfig(const TransformerParams &params, cons
         m_steelGradeCombo->setToolTip(db.lastError());
     }
     setCellWidget(row - 1, 2, m_steelGradeCombo);
+    item(row - 1, 4)->setFlags(item(row - 1, 4)->flags() & ~Qt::ItemIsEditable);
+    m_steelSupplierCombo = new QComboBox(this);
+    m_steelSupplierCombo->setObjectName(QStringLiteral("steelSupplierCombo"));
+    m_steelSupplierCombo->addItem(QStringLiteral("民营"), false);
+    m_steelSupplierCombo->addItem(QStringLiteral("宝武首"), true);
+    m_steelSupplierCombo->setCurrentIndex(input.useBaowuSteel ? 1 : 0);
+    setCellWidget(row - 1, 4, m_steelSupplierCombo);
+    connect(m_steelSupplierCombo, &QComboBox::currentIndexChanged, this, [this] {
+        updateEnterpriseSteelDefaults();
+        scheduleDesignCore();
+    });
     connect(m_steelGradeCombo, &QComboBox::currentIndexChanged,
-            this, [this](int) { updateSteelThickness(); });
+            this, [this](int) { updateEnterpriseSteelDefaults(); updateSteelThickness(); });
+    addInputRow(row++, "硅钢片厚(mm)", QString(),
+                "默认硅钢单价(元/kg)", QString(), "steelThickness", "defaultSteelPrice");
+    auto *thicknessItem = item(row - 1, 2);
+    thicknessItem->setFlags(thicknessItem->flags() & ~Qt::ItemIsEditable);
+    thicknessItem->setToolTip(QStringLiteral("由硅钢牌号的首组两位数字确定"));
+    item(row - 1, 4)->setFlags(item(row - 1, 4)->flags() & ~Qt::ItemIsEditable);
     m_steelCurveRangeRow = row;
     addParamRow(row++, QStringLiteral("曲线磁密下限(T)"), QString(),
                 QStringLiteral("曲线磁密上限(T)"), QString());
@@ -1912,18 +1998,34 @@ void ParamTableWidget::saveToInput(CalcInput &input) const
         }
     };
 
+    // 保留方案内的备用输入，企业默认值由计算引擎根据当前牌号和容量决定。
+    const auto setStoredSteelValue = [&](const QString &key, double &dst) {
+        const auto address = m_inputRefs.value(key, {-1, -1});
+        const auto *cell = item(address.first, address.second);
+        if (!cell) return;
+        const auto stored = cell->data(Qt::UserRole);
+        if (!stored.isValid()) {
+            setDouble(key, dst);
+            return;
+        }
+        bool ok = false;
+        const double value = stored.toDouble(&ok);
+        if (ok) dst = value;
+    };
     // 铁芯
     setDouble("coreDiameter", input.coreDiameter_mm);
-    setDouble("stackFactor", input.stackFactor);
+    setStoredSteelValue("stackFactor", input.stackFactor);
     setDouble("coreStraight", input.coreStraight_mm);
     setDouble("ellipseAngle", input.ellipseAngle_deg);
-    setDouble("coreLossCraftCoef", input.coreLossCraftCoef);
-    setDouble("yokeLossCraftCoef", input.yokeLossCraftCoef);
+    setStoredSteelValue("coreLossCraftCoef", input.coreLossCraftCoef);
+    setStoredSteelValue("yokeLossCraftCoef", input.yokeLossCraftCoef);
     input.legacyUnitLossRecordText = cellText(QStringLiteral("legacyUnitLossRecord"));
     input.legacyCraftCoefRecordText = cellText(QStringLiteral("legacyCraftCoefRecord"));
     setInt("seamCount", input.seamCount);
     const QString grade = selectedSteelGrade();
     input.steelGrade = grade;
+    input.useBaowuSteel = m_steelSupplierCombo && m_steelSupplierCombo->currentData().toBool()
+        && DesignDatabase::baowuSteelAvailable(grade);
     input.steelThickness_mm = CalcInput::thicknessFromSteelGrade(grade);
 
     // 低压绕组
@@ -1970,9 +2072,10 @@ void ParamTableWidget::saveToInput(CalcInput &input) const
     setDouble("yokePiece3Stack", input.yokePiece3Stack_mm);
     setDouble("yokeWidenTo", input.yokeWidenTo_mm);
     setInt("yokeWidenStages", input.yokeWidenStages);
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < int(std::size(input.yokeSteps_mm)); ++i) {
         if(i>=16) input.yokeSteps_mm[i]=m_recommendationBaseInput.yokeSteps_mm[i];
-        setDouble(QStringLiteral("yokeStep_%1").arg(i), input.yokeSteps_mm[i]);
+        if (i < displayedCoreStages)
+            setDouble(QStringLiteral("yokeStep_%1").arg(i), input.yokeSteps_mm[i]);
     }
 
     // 八 绕组工艺（油道与绝缘细节）
@@ -2017,15 +2120,15 @@ void ParamTableWidget::addProModeSections(int &row, const CalcInput &input)
     addInputRow(row++, "补充片3手工半叠厚(mm)", QString::number(input.yokePiece3Stack_mm),
                 "", "",
                 "yokePiece3Stack", {});
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < displayedCoreStages; ++i) {
         addInputRow(row++, QStringLiteral("轭阶梯 %1 外伸半宽(mm)").arg(i + 1),
                     QString::number(input.yokeSteps_mm[i]), {}, {},
                     QStringLiteral("yokeStep_%1").arg(i), {});
-        const QString note = i < 16
+        const QString note = i < 15
             ? QStringLiteral("轭阶梯-1表示自动；实际采用值见补充参数的计算说明页。")
             : QStringLiteral("第%1级为备用工艺参数：可编辑并随方案保存，当前没有对应片宽、叠厚几何数据，不参与计算。").arg(i + 1);
         item(row - 1, 2)->setToolTip(note);
-        item(row - 1, 5)->setText(i < 16 ? QStringLiteral("轭阶梯-1=自动")
+        item(row - 1, 5)->setText(i < 15 ? QStringLiteral("轭阶梯-1=自动")
                                         : QStringLiteral("备用：仅保存，未参与计算"));
         item(row - 1, 5)->setToolTip(note);
     }

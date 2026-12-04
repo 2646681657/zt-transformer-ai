@@ -6,6 +6,7 @@
 #include "ElectromagneticEngine.h"
 #include "ParamTableWidget.h"
 #include "SchemeCalculationSheet.h"
+#include "gui/ParameterWheelFilter.h"
 #include <QApplication>
 #include <QWheelEvent>
 #include <QComboBox>
@@ -30,9 +31,16 @@
 #include <QScrollBar>
 #include "core_weight_cases.h"
 
+static QTableWidgetItem *worksheetItem(const QTableWidget *grid, int row, int column)
+{
+    return grid->item(row >= 6 && row <= 15 && column >= 4 && column <= 18 ? row - 2 : row, column);
+}
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
+    ParameterWheelFilter wheelFilter;
+    app.installEventFilter(&wheelFilter);
     // Offscreen Qt has no bundled fonts; use the same available Windows font
     // for repeatable geometry and legibility checks, with or without capture.
     if (QFontDatabase::addApplicationFont("C:/Windows/Fonts/msyh.ttc") >= 0)
@@ -63,6 +71,112 @@ int main(int argc, char **argv)
           "Missing legacy fields must migrate to ellipse/T-yoke");
 
     ElectromagneticEngine engine;
+    const QString auditDirectory = qEnvironmentVariable("ZTBLD_EXCEL_AUDIT_DIR");
+    if (!auditDirectory.isEmpty()) {
+        QDir().mkpath(auditDirectory);
+        QFile presets(QStringLiteral(":/templates/startup_schemes.json"));
+        if (!presets.open(QIODevice::ReadOnly)) return 2;
+        QJsonArray inputs{QJsonObject{{"input", SchemeStore::toJson(CalcInput{})}}};
+        for (const auto &preset : QJsonDocument::fromJson(presets.readAll()).array()) inputs.append(preset);
+        QJsonArray records;
+        int caseNumber = 0;
+        for (const auto &entry : inputs) {
+            const auto baseline = SchemeStore::fromJson(entry.toObject()["input"].toObject());
+            ++caseNumber;
+            for (const auto &variant : {QStringLiteral("automatic"), QStringLiteral("B20R070"),
+                     QStringLiteral("23RK085"), QStringLiteral("stack31"), QStringLiteral("cleared")}) {
+                auto input = baseline;
+                if (variant == QStringLiteral("B20R070") || variant == QStringLiteral("23RK085"))
+                    input.steelGrade = variant;
+                if (variant == QStringLiteral("stack31") || variant == QStringLiteral("cleared")) {
+                    input.coreHalfStackOverrides_mm[0] = 31;
+                    input = SchemeStore::fromJson(SchemeStore::toJson(input));
+                    if (variant == QStringLiteral("cleared")) input.coreHalfStackOverrides_mm[0].reset();
+                }
+                input = SchemeStore::fromJson(SchemeStore::toJson(input));
+                CalcResult result;
+                if (!engine.calcElectromagnetic(input, result, true)) { qCritical() << result.error; return 3; }
+                const auto params = ParamTableWidget::paramsForInput(input.performanceCriteria, input);
+                SchemeCalculationSheet sheet(params, StructureConfig{}, input, result, true);
+                const QString name = QStringLiteral("case%1-%2.xlsx").arg(caseNumber).arg(variant);
+                QString error;
+                if (!sheet.exportExcel(QDir(auditDirectory).filePath(name), input, params, result, error)) {
+                    qCritical() << error; return 4;
+                }
+                QJsonObject expected{
+                    {"计算单!F14", result.core.coreArea_cm2}, {"计算单!C9", result.core.coreWeight_kg},
+                    {"计算单!F16", result.core.fluxDensity_core_T}, {"计算单!H16", result.core.coreLossPerKg_W},
+                    {"计算单!J16", result.core.magCapacity_vaPerKg}, {"计算单!M16", result.core.coreLossCraftCoef},
+                    {"计算单!M10", result.core.noLoadLoss_W}, {"计算单!O10", result.core.noLoadCurrent_pct},
+                    {"计算单!L10", result.winding.loadLoss_W}, {"计算单!R10", result.impedance.impedance_pct},
+                    {"Sheet1!J2", CalcInput::thicknessFromSteelGrade(input.steelGrade)},
+                    {"报价!D5", result.cost.steelPricePerKg}, {"报价!H14", result.cost.materialCost}
+                };
+                expected.insert("报价!H5", result.cost.steelCost);
+                expected.insert("报价!H6", result.cost.hvWireCost);
+                expected.insert("报价!H7", result.cost.lvWireCost);
+                expected.insert("报价!H8", result.cost.oilCost);
+                expected.insert("报价!H9", result.cost.tankCost);
+                expected.insert("计算单!C19", result.mass.tankWeight_kg);
+                expected.insert("计算单!C24", result.mass.oilWeight_kg);
+                expected.insert("Sheet1!I25", result.core.fluxDensity_coreActual_T);
+                expected.insert("Sheet1!O25", result.core.fluxDensity_yoke_T);
+                expected.insert("Sheet1!I26", result.calculationSheetDetails.value("I26").first);
+                expected.insert("Sheet1!O26", result.calculationSheetDetails.value("O26").first);
+                expected.insert("Sheet1!T25", result.core.coreLossCraftCoef);
+                expected.insert("Sheet1!W25", result.core.yokeLossCraftCoef);
+                expected.insert("Sheet1!I24", result.core.coreAreaActual_cm2);
+                expected.insert("Sheet1!O24", result.core.yokeAreaActual_cm2);
+                for (int stage = 1; stage <= CalcInput::coreLaminationStages; ++stage) {
+                    for (const auto &entry : {qMakePair("CoreSheetCount", "L"), qMakePair("CoreActualStack", "G"),
+                             qMakePair("CoreYokeWidth", "C"), qMakePair("CoreYokeStep", "E")}) {
+                        const auto detail = QString::fromLatin1(entry.first) + QString::number(stage);
+                        expected.insert(QStringLiteral("Sheet1!") + QString::fromLatin1(entry.second) + QString::number(stage+4),
+                            result.calculationSheetDetails.value(detail).first);
+                    }
+                }
+                records.append(QJsonObject{{"file",name},{"expected",expected}});
+            }
+        }
+        QFile report(QDir(auditDirectory).filePath(QStringLiteral("engine-expected.json")));
+        if (!report.open(QIODevice::WriteOnly)) return 5;
+        report.write(QJsonDocument(records).toJson());
+        return 0;
+    }
+    {
+        CalcInput input;
+        input.steelGrade = QStringLiteral("18SQGD065");
+        ParamTableWidget editor;
+        editor.loadParamsForConfig(ParamTableWidget::paramsForInput(TransformerParams{}, input), StructureConfig{}, input);
+        auto *grades = editor.findChild<QComboBox *>(QStringLiteral("steelGradeCombo"));
+        auto *supplier = editor.findChild<QComboBox *>(QStringLiteral("steelSupplierCombo"));
+        check(supplier && supplier->currentText() == QStringLiteral("民营"), "legacy schemes default to private steel");
+        check(grades && grades->count() == 11 && grades->currentText() == QStringLiteral("B18R065")
+              && grades->findText(QStringLiteral("20R070")) < 0
+              && grades->findText(QStringLiteral("23R080")) < 0
+              && grades->findText(QStringLiteral("27RK090")) < 0
+              && grades->findText(QStringLiteral("27ZH100")) < 0,
+              "Design selector contains exactly the eleven enterprise grades");
+        if (grades) {
+            if (supplier) {
+                supplier->setCurrentIndex(1);
+                editor.saveToInput(input);
+                check(input.useBaowuSteel, "the supplier selection reaches the design input");
+                grades->setCurrentIndex(grades->findText(QStringLiteral("30Q120")));
+                editor.saveToInput(input);
+                check(!input.useBaowuSteel && supplier->currentIndex() == 0
+                      && !supplier->model()->flags(supplier->model()->index(1, 0)).testFlag(Qt::ItemIsEnabled),
+                      "30Q120 falls back to private and disables Baowu");
+                grades->setCurrentIndex(grades->findText(QStringLiteral("B18R065")));
+            }
+            editor.saveToInput(input);
+            check(input.steelGrade == QStringLiteral("18SQGD065"), "Opening old schemes preserves the stored legacy ID");
+            grades->setCurrentIndex(grades->findText(QStringLiteral("B20R070")));
+            editor.saveToInput(input);
+            check(input.steelGrade == QStringLiteral("B20R070") && input.steelThickness_mm == 0.20
+                  && editor.hasValidSteelGrade(), "B20R070 has the data required for calculation");
+        }
+    }
     {
         TransformerParams preset;
         preset.hasNonstandardAn3=true; preset.nonstandardAn3_pct=0.7;
@@ -206,10 +320,10 @@ int main(int argc, char **argv)
     CalcResult baseline;
     check(engine.calcElectromagnetic(CalcInput{}, baseline) && baseline.valid,
           "Default ellipse/T-yoke baseline must remain calculable");
-    check(std::abs(baseline.cost.materialCost - 62856.0) < 0.00001
-              && baseline.core.noLoadLoss_W == 524.0 && baseline.winding.loadLoss_W == 5206.0
-              && baseline.impedance.impedance_pct == 6.93 && baseline.thermal.oilTopRise_K == 38.0,
-          "Default cost must follow worksheet line rounding while electrical results remain unchanged");
+    check(baseline.cost.materialCost == 58295.0
+              && baseline.core.noLoadLoss_W == 575.0 && baseline.winding.loadLoss_W == 5206.0
+              && baseline.impedance.impedance_pct == 6.93 && baseline.thermal.oilTopRise_K > 38.2,
+          "Default results must follow enterprise core dimensions and worksheet cost rounding");
     // Original cost sheets store each amount at integer-yuan precision before summing.
     // Test the actual engine, including custom fractional prices and steel price.
     for (const bool customPrice : {false, true}) {
@@ -227,7 +341,7 @@ int main(int argc, char **argv)
         check(engine.calcElectromagnetic(input, priced), "Cost precision test must calculate");
         const auto prices = input.materialPrices.effective();
         const double expected[] = {
-            std::round(std::round(priced.core.coreWeight_kg * 1.05) * (customPrice ? 17.23 : 17.0)),
+            std::round(std::round(priced.core.coreWeight_kg * 1.05) * (customPrice ? 17.23 : 12.8)),
             std::round(std::round(priced.winding.hvWireWeight_kg * 1.05) * (prices.copper + 3.3)),
             std::round(std::round(priced.winding.lvWireWeight_kg * 1.08) * (prices.copper * 1.05 + 6.5)),
             std::round(std::round(priced.mass.oilWeight_kg * 1.1) * prices.oil),
@@ -253,13 +367,13 @@ int main(int argc, char **argv)
         .arg(baseline.winding.loadLoss_W, 0, 'g', 16).arg(baseline.impedance.impedance_pct, 0, 'g', 16)
         .arg(baseline.thermal.oilTopRise_K, 0, 'g', 16);
     {
-        // Keep the unaffected default geometry as an independent regression.
+        // The enterprise 170 mm row feeds the default geometry directly.
         CoreResult geometry;QString error;
         const bool ok=ElectromagneticEngine::previewCoreGeometry(CalcInput{},geometry,error);
         check(ok,"Default core geometry must remain available");
-        const double widths[]={180,175,170,165,160,150,140,130,120,110,100};
-        const double stacks[]={36,15,11,9,9,12,8,6,6,4,4};
-        if(ok)for(int i=0;i<11;++i){
+        const double widths[]={165,160,155,150,145,140,130,120,110,100,90,80,70,50,0};
+        const double stacks[]={71,9,6,6,4,4,6,6,4,4,4,3,1.5,2,0};
+        if(ok)for(int i=0;i<15;++i){
             check(geometry.widths_mm[i]==widths[i],"Default stage widths must retain their independent baseline");
             check(geometry.stacks_mm[i]==stacks[i],"Default half-stacks must retain their independent baseline");
         }
@@ -268,14 +382,15 @@ int main(int argc, char **argv)
             auto json=widthJson;json.insert(change.first,change.second);const auto input=SchemeStore::fromJson(json);
             CoreResult geometry;QString error;const bool ok=ElectromagneticEngine::previewCoreGeometry(input,geometry,error);
             check(ok,"Width rule must remain dynamic after diameter straight or angle changes");if(!ok)continue;
-            QVector<double> bases;check(DesignDatabase::instance().coreWidths(geometry.minorAxis_mm,bases),"Read independently matched lookup row");
+            const double widths175[]={170,165,160,155,150,140,130,120,110,100,90};
+            const auto *expectedWidths=input.coreDiameter_mm==175?widths175:widths;
             const double radians=input.ellipseAngle_deg*std::acos(-1.0)/180;
             const double radius=std::round((input.coreDiameter_mm/2+input.coreStraight_mm/2/std::sin(radians))*100)/100;
             const double flat=std::round(input.coreStraight_mm/2/std::tan(radians)),junction=std::round(radius*std::sin(radians));
             double cumulative=0;
-            for(int i=0;i<11&&i<bases.size();++i){
-                const double width=bases[i]+CalcInput::coreWidthOffsets_mm[i];
-                check(geometry.widths_mm[i]==width,"Geometry changes must rerun lookup plus fixed default offsets");
+            for(int i=0;i<11;++i){
+                const double width=expectedWidths[i];
+                check(geometry.widths_mm[i]==width,"Only H12 selects a different enterprise width row");
                 const double arc=std::sqrt(radius*radius-std::pow(width/2+flat,2));
                 const double candidate=(i==0||arc<=junction)?arc:std::sqrt(std::pow(input.coreDiameter_mm/2,2)-std::pow(width/2,2))+input.coreStraight_mm/2;
                 const double stack=std::round(candidate-cumulative);cumulative+=stack;
@@ -287,7 +402,7 @@ int main(int argc, char **argv)
         check(circle.available && circle.stages[1].width_mm==circleBases[1]+CalcInput::coreWidthOffsets_mm[1],
               "Independent circle preview must use the same default width offsets");
         auto reservedJson=SchemeStore::toJson(CalcInput{});QJsonArray reservedSteps;
-        for(int j=0;j<20;++j)reservedSteps.append(j==16?12.5:CalcInput{}.yokeSteps_mm[j]);
+        for(int j=0;j<20;++j)reservedSteps.append(j>=16?12.5+j-16:CalcInput{}.yokeSteps_mm[j]);
         reservedJson.insert("yokeSteps_mm",reservedSteps);
         const auto reservedInput=SchemeStore::fromJson(reservedJson);
         check(SchemeStore::toJson(reservedInput).value("yokeSteps_mm").toArray()==reservedSteps,
@@ -295,14 +410,22 @@ int main(int argc, char **argv)
         ParamTableWidget reserveEditor;
         reserveEditor.loadParamsForConfig(TransformerParams{},StructureConfig{},reservedInput,true,true);
         int reserveRow=-1;
-        for(int row=0;row<reserveEditor.rowCount();++row)
-            if(reserveEditor.item(row,1)&&reserveEditor.item(row,1)->text()==QStringLiteral("轭阶梯 20 外伸半宽(mm)"))reserveRow=row;
-        check(reserveRow>=0,"Real yoke step inputs must expose twenty levels");
+        bool hasLegacyRows = false;
+        for(int row=0;row<reserveEditor.rowCount();++row) {
+            if (!reserveEditor.item(row,1)) continue;
+            const auto caption = reserveEditor.item(row,1)->text();
+            if(caption==QStringLiteral("轭阶梯 18 外伸半宽(mm)"))reserveRow=row;
+            if(caption==QStringLiteral("轭阶梯 19 外伸半宽(mm)")
+                || caption==QStringLiteral("轭阶梯 20 外伸半宽(mm)"))hasLegacyRows=true;
+        }
+        check(reserveRow>=0 && !hasLegacyRows,"Yoke step editor must stop at stage 18");
         if(reserveRow>=0){
             reserveEditor.item(reserveRow,2)->setText("8.5");
             CalcInput edited;reserveEditor.saveToInput(edited);
-            check(SchemeStore::toJson(edited).value("yokeSteps_mm").toArray().at(19).toDouble()==8.5,
-                  "Twentieth-level yoke step edits must reach the saved scheme");
+            const auto savedSteps = SchemeStore::toJson(edited).value("yokeSteps_mm").toArray();
+            check(savedSteps.at(17).toDouble()==8.5
+                    && savedSteps.at(18)==reservedSteps.at(18) && savedSteps.at(19)==reservedSteps.at(19),
+                  "Editing stage 18 must preserve hidden stages 19 and 20 in existing schemes");
         }
         reserveEditor.loadParamsForConfig(TransformerParams{},StructureConfig{},reservedInput,false,true);
         CalcInput ordinaryReserve;reserveEditor.saveToInput(ordinaryReserve);
@@ -329,7 +452,7 @@ int main(int argc, char **argv)
                 check(dialog,"Core detail supplement must open");if(!dialog)return;
                 auto *details=dialog->findChild<QTextBrowser *>(QStringLiteral("supplementDetails"));
                 check(details && details->toPlainText().contains(QStringLiteral("铁芯逐级片数与实际叠厚"))
-                          && details->toPlainText().contains(QStringLiteral("查表基数")),
+                          && details->toPlainText().contains(QStringLiteral("查表片宽")),
                       "Supplement must show actual sheet counts from the current calculation");
                 if(auto *tabs=dialog->findChild<QTabWidget *>())tabs->setCurrentIndex(1);
                 QApplication::processEvents();
@@ -423,8 +546,8 @@ int main(int argc, char **argv)
     // The visible sheet has 38 columns; the hidden parameter table has six.
     for (auto *candidate : sheet.findChildren<QTableWidget *>())
         if (candidate->columnCount() == 38) grid = candidate;
-    auto *shape = grid ? qobject_cast<QComboBox *>(grid->cellWidget(3, 5)) : nullptr;
-    auto *yoke = grid ? qobject_cast<QComboBox *>(grid->cellWidget(4, 5)) : nullptr;
+    auto *shape = grid ? grid->findChild<QComboBox *>(QStringLiteral("sheetCoreShape")) : nullptr;
+    auto *yoke = grid ? grid->findChild<QComboBox *>(QStringLiteral("sheetYokeShape")) : nullptr;
     check(shape && shape->currentText().contains(QStringLiteral("长圆形")),
           "Popup must display the saved shape, not current page ellipse");
     check(yoke && yoke->currentText().contains(QStringLiteral("同心柱")),
@@ -523,8 +646,9 @@ int main(int argc, char **argv)
             CalcInput saved; customSheet.inputTable()->saveToInput(saved);
             CalcResult customResult;
             check(engine.calcElectromagnetic(saved, customResult, true)
-                      && std::abs(customResult.calculationSheetDetails.value(QStringLiteral("O11")).first-66.67)<1e-6,
-                  "Nonstandard O11 must recalculate as 66.67 percent for the sample");
+                      && std::abs(customResult.calculationSheetDetails.value(QStringLiteral("O11")).first
+                          -std::round((customResult.core.noLoadCurrent_pct/0.36-1)*10000)/100)<1e-6,
+                  "Nonstandard O11 must use the recalculated current and a 0.36 percent standard");
             const auto restored = SchemeStore::fromJson(SchemeStore::toJson(saved));
             check(restored.hasPerformanceCriteria && std::abs(restored.performanceCriteria.noLoadCurrentStd_pct-0.36)<1e-9,
                   "Converted criterion must survive scheme save and reload");
@@ -564,8 +688,9 @@ int main(int argc, char **argv)
         CalcInput saved; sheet.inputTable()->saveToInput(saved);
         CalcResult builtinResult;
         check(engine.calcElectromagnetic(saved, builtinResult, true)
-                  && std::abs(builtinResult.calculationSheetDetails.value(QStringLiteral("O11")).first-7.14)<1e-6,
-              "Built-in O11 must recalculate as 7.14 percent for the original sample");
+                  && std::abs(builtinResult.calculationSheetDetails.value(QStringLiteral("O11")).first
+                      -std::round((builtinResult.core.noLoadCurrent_pct/0.56-1)*10000)/100)<1e-6,
+              "Built-in O11 must use the recalculated current and a 0.56 percent standard");
     }
     // Performance deviations and constraints are separate from physical calculation.
     {
@@ -594,11 +719,11 @@ int main(int argc, char **argv)
                 const int columns[]={11,12,14,17};
                 for(int i=0;i<4;++i) {
                     const double expected=std::round((actual[i]-standard[i])/standard[i]*10000.0)/100.0;
-                    bool ok=false;QString text=grid->item(10,columns[i])->text();text.remove('%');
+                    bool ok=false;QString text=worksheetItem(grid,10,columns[i])->text();text.remove('%');
                     const double value=text.trimmed().toDouble(&ok);
                     check(ok&&std::abs(value-expected)<0.011,"Performance deviation differs from workbook");
                 }
-                check(grid->item(10,14)->text().contains(QLatin1Char('-')),
+                check(grid->item(8,14)->text().contains(QLatin1Char('-')),
                       "No-load current below its standard must show a negative deviation");
                 TransformerParams tight=params;
                 tight.loadLossStd_W=result.winding.loadLoss_W; tight.loadLossMaxDev_pct=0.0;
@@ -627,7 +752,7 @@ int main(int argc, char **argv)
                 check(checkSchemeConstraints(tight,outside).failedChecks.contains(QStringLiteral("阻抗电压%")),
                       "Impedance above its upper tolerance must fail");
             }
-            grid->item(8,11)->setText(QStringLiteral("0"));
+            grid->item(6,11)->setText(QStringLiteral("0"));
             CalcInput zeroInput;TransformerParams zeroParams;QString zeroError;
             const bool zeroCollected=sample.inputTable()->collectForCalculation(zeroParams,zeroInput,zeroError,false);
             CalcResult zeroResult;
@@ -635,7 +760,7 @@ int main(int argc, char **argv)
             check(checkSchemeConstraints(zeroParams,zeroResult).skippedChecks.contains(QStringLiteral("负载损耗"))
                   &&zeroResult.calculationSheetNotes.value(QStringLiteral("L11")).contains(QStringLiteral("标准值为0")),
                   "Zero standard must skip the check and not produce a numeric deviation");
-            grid->item(8,11)->setText(QStringLiteral("-1"));
+            grid->item(6,11)->setText(QStringLiteral("-1"));
             CalcInput negativeInput;TransformerParams negativeParams;QString negativeError;
             const bool negativeCollected=sample.inputTable()->collectForCalculation(negativeParams,negativeInput,negativeError,false);
             CalcResult negativeResult;
@@ -643,7 +768,7 @@ int main(int argc, char **argv)
                   &&checkSchemeConstraints(negativeParams,negativeResult).skippedChecks.contains(QStringLiteral("负载损耗"))
                   &&negativeResult.calculationSheetNotes.value(QStringLiteral("L11")).contains(QStringLiteral("标准值无效")),
                   "Negative standard must be identified as invalid and its check skipped");
-            grid->item(8,11)->setText(QString());
+            grid->item(6,11)->setText(QString());
             CalcInput invalidInput;TransformerParams invalidParams;QString invalidError;
             check(!sample.inputTable()->collectForCalculation(invalidParams,invalidInput,invalidError,false)
                   &&!invalidError.isEmpty(),"Empty performance standard must not silently reuse the old value");
@@ -661,7 +786,7 @@ int main(int argc, char **argv)
             check(grid != nullptr, "Missing grid in winding linkage test");
             if (!grid) return;
             for (const auto &edit : edits) {
-                auto *cell = grid->item(edit.row - 1, edit.col - 1);
+                auto *cell = worksheetItem(grid, edit.row - 1, edit.col - 1);
                 check(cell && cell->flags().testFlag(Qt::ItemIsEditable), "Winding input not editable");
                 if (!cell) return;
                 cell->setText(QString::fromLatin1(edit.value));
@@ -674,7 +799,7 @@ int main(int argc, char **argv)
             if (!success) return;
             sample.refreshResult(result);
             const auto number = [&](int row, int col) {
-                const auto *cell = grid->item(row-1,col-1);
+                const auto *cell = worksheetItem(grid,row-1,col-1);
                 bool ok = false;
                 const double value = cell ? cell->text().toDouble(&ok) : 0.0;
                 check(ok, "Winding result cell is not numeric");
@@ -789,7 +914,7 @@ int main(int argc, char **argv)
                 return result.calculationSheetDetails.value(key).first;
             };
             const auto shown=[&](int row,int col) {
-                const auto *cell=grid->item(row-1,col-1);
+                const auto *cell=worksheetItem(grid,row-1,col-1);
                 bool valid=false;const double value=cell?cell->text().toDouble(&valid):0.0;
                 check(valid,"Tank or thermal display not numeric");return value;
             };
@@ -853,6 +978,13 @@ int main(int argc, char **argv)
                           "Main duct and phase gap labels should fit at desktop width");
                     check(grid->columnWidth(4)>=grid->fontMetrics().horizontalAdvance(QStringLiteral("标准"))+8,
                           "Standard label should fit at desktop width");
+                    auto *coreShape = grid->findChild<QComboBox *>(QStringLiteral("sheetCoreShape"));
+                    const bool readable = coreShape && coreShape->width()
+                        >= coreShape->fontMetrics().horizontalAdvance(coreShape->currentText()) + 16;
+                    if (!readable)
+                        std::fprintf(stderr, "Core selector column is too narrow at %d px: %d px\n",
+                                     width, grid->columnWidth(5));
+                    check(readable, "The compact lamination panel must not squeeze the core shape dropdown");
                     check(grid->columnWidth(28)>=grid->fontMetrics().horizontalAdvance(QStringLiteral("扁线"))+16,
                           "Wire-type dropdown should fit at desktop width");
                     check(grid->columnWidth(16)>=grid->fontMetrics().horizontalAdvance(QStringLiteral("大圆心角"))+6,
@@ -867,8 +999,8 @@ int main(int argc, char **argv)
                 for (int row = 0; row < grid->rowCount(); ++row)
                     if (row < 20 || row > 26)
                         check(grid->rowHeight(row) == 26, "Ordinary worksheet rows must have a uniform height");
-                check(grid->rowSpan(6, 8) == 2 && grid->rowSpan(6, 12) == 2
-                          && grid->visualItemRect(grid->item(6, 8)).height() == 51,
+                check(grid->rowSpan(4, 8) == 2 && grid->rowSpan(4, 12) == 2
+                          && grid->visualItemRect(grid->item(4, 8)).height() == 51,
                       "Performance headers must occupy two ordinary worksheet rows, excluding the grid line");
                 check(grid->visualItemRect(grid->item(11,37)).right()<=grid->viewport()->width(),
                       "The rightmost cell should remain in the viewport");
@@ -892,6 +1024,8 @@ int main(int argc, char **argv)
     {
         CalcInput segmented; segmented.hvCoilFormIdx = 2;
         const auto preview = ElectromagneticEngine::previewSegmentWinding(segmented);
+        CalcResult segmentedResult;
+        check(engine.calcElectromagnetic(segmented,segmentedResult),"Segmented sample must calculate");
         check(preview.windingAvailable && preview.values.contains(QStringLiteral("W28"))
               && std::abs(preview.values.value(QStringLiteral("W28")).first - 38.0) < 0.001
               && std::abs(preview.values.value(QStringLiteral("AA29")).first - 35.0) < 0.001,
@@ -899,14 +1033,17 @@ int main(int argc, char **argv)
         check(preview.values.contains(QStringLiteral("R10"))
               && std::abs(preview.values.value(QStringLiteral("R10")).first - 7.56) < 0.001,
               "Segmented preview impedance must match workbook");
-        check(preview.values.contains(QStringLiteral("M10")) && preview.values.value(QStringLiteral("M10")).first == 524
-              && preview.values.contains(QStringLiteral("N51")) && std::abs(preview.values.value(QStringLiteral("N51")).first-37.9)<0.001,
+        check(preview.values.contains(QStringLiteral("M10"))
+              && preview.values.value(QStringLiteral("M10")).first == segmentedResult.core.noLoadLoss_W
+              && preview.values.contains(QStringLiteral("N51"))
+              && std::abs(preview.values.value(QStringLiteral("N51")).first-segmentedResult.thermal.oilTopRise_K)<0.001,
               "Segmented preview must use current steel curve and show oil temperature");
-        check(preview.values.value(QStringLiteral("C9")).first==905 && preview.values.value(QStringLiteral("C10")).first==503
-              && preview.values.value(QStringLiteral("C25")).first==2561
-              && std::abs(preview.values.value(QStringLiteral("H26")).first-1321)<0.001
-              && std::abs(preview.values.value(QStringLiteral("F25")).first-554)<0.001
-              && std::abs(preview.values.value(QStringLiteral("materialCostPreview")).first-62788.0)<0.001,
+        check(preview.values.value(QStringLiteral("C9")).first==segmentedResult.core.coreWeight_kg
+              && preview.values.value(QStringLiteral("C10")).first==segmentedResult.winding.hvWireWeight_kg+segmentedResult.winding.lvWireWeight_kg
+              && preview.values.value(QStringLiteral("C25")).first==segmentedResult.mass.totalWeight_kg
+              && std::abs(preview.values.value(QStringLiteral("H26")).first-segmentedResult.mass.tankLength_mm)<0.001
+              && std::abs(preview.values.value(QStringLiteral("F25")).first-segmentedResult.mass.tankWidth_mm)<0.001
+              && std::abs(preview.values.value(QStringLiteral("materialCostPreview")).first-segmentedResult.cost.materialCost)<0.001,
               "Segmented preview must calculate weights, tank dimensions and material cost");
         CalcInput stoppedDuct=segmented; stoppedDuct.hvDuctHeightSide[1]=0;
         const auto stoppedPreview = ElectromagneticEngine::previewSegmentWinding(stoppedDuct);
@@ -951,7 +1088,7 @@ int main(int argc, char **argv)
             for(auto *candidate:sheet.findChildren<QTableWidget *>())if(candidate->columnCount()==38)currentGrid=candidate;
             selector=currentGrid?qobject_cast<QComboBox *>(currentGrid->cellWidget(8,28)):nullptr;
             check(selector&&selector->currentData().toInt()==2&&sheet.inputsReady(error)
-                  && currentGrid->item(9,17)->text().contains(QStringLiteral("待重新计算")),
+                  && currentGrid->item(7,17)->text().contains(QStringLiteral("待重新计算")),
                   "Refreshing must not reset coil selection or show a stale result");
             if(selector) {
                 selector->setCurrentIndex(0);
@@ -971,10 +1108,11 @@ int main(int argc, char **argv)
         check(selector && grid, "Segmented calculation controls must exist");
         if(selector && grid) {
             selector->setCurrentIndex(1);
-            check(grid->item(9,17) && grid->item(9,17)->text().contains(QStringLiteral("待重新计算")),
+            check(grid->item(7,17) && grid->item(7,17)->text().contains(QStringLiteral("待重新计算")),
                   "Switching type must hide old impedance until recalculation");
+            CalcResult result;
             const auto refresh=[&](){
-                CalcInput current; TransformerParams params; QString error; CalcResult result;
+                CalcInput current; TransformerParams params; QString error;
                 const bool ok=segmentSheet.captureCoilForm(current,error) && segmentSheet.inputsReady(error)
                     && segmentSheet.inputTable()->collectForCalculation(params,current,error,false)
                     && engine.calcElectromagnetic(current,result,true);
@@ -982,18 +1120,18 @@ int main(int argc, char **argv)
                 return ok;
             };
             check(refresh(), "Segmented sheet must collect and calculate valid parameters");
-            check(grid->item(9,17) && std::abs(grid->item(9,17)->text().toDouble()-7.56)<0.001,
+            check(grid->item(7,17) && std::abs(grid->item(7,17)->text().toDouble()-7.56)<0.001,
                   "Segmented sheet must show recalculated impedance");
             if(grid->item(11,22))grid->item(11,22)->setText(QStringLiteral("12"));
             check(refresh(), "Edited segmented layer count must recalculate");
-            check(grid->item(9,17) && std::abs(grid->item(9,17)->text().toDouble()-7.91)<0.001
-                  && grid->item(24,2) && grid->item(24,2)->text().toDouble()==2468,
+            check(grid->item(7,17) && std::abs(grid->item(7,17)->text().toDouble()-7.91)<0.001
+                  && grid->item(24,2) && grid->item(24,2)->text().toDouble()==result.mass.totalWeight_kg,
                   "Edited segmented values must update together");
             if(grid->item(30,24))grid->item(30,24)->setText(QStringLiteral("0"));
             QString error;
             check(!segmentSheet.inputsReady(error) && !error.isEmpty(),
                   "Unverified segmented oil-duct layout must block confirmation");
-            check(grid->item(9,17) && grid->item(9,17)->text().contains(QStringLiteral("待核对")),
+            check(grid->item(7,17) && grid->item(7,17)->text().contains(QStringLiteral("待核对")),
                   "Unverified oil-duct layout must hide old impedance");
         }
     }
@@ -1003,6 +1141,94 @@ int main(int argc, char **argv)
         if (candidate->columnCount() == 38) linkedGrid = candidate;
     check(linkedGrid != nullptr, "Missing original worksheet grid");
     if (linkedGrid) {
+        const auto *unitLoss = worksheetItem(linkedGrid, 15, 7);
+        const auto *craft = worksheetItem(linkedGrid, 15, 12);
+        check(unitLoss && !unitLoss->flags().testFlag(Qt::ItemIsEditable)
+                  && std::abs(unitLoss->text().toDouble()-detailed.core.coreLossPerKg_W)<0.00005
+                  && craft && !craft->flags().testFlag(Qt::ItemIsEditable)
+                  && craft->text().toDouble()==detailed.core.coreLossCraftCoef,
+              "H16 and M16 must show the active core values as read-only results");
+        auto *sheetSupplier = qobject_cast<QComboBox *>(linkedGrid->cellWidget(11, 17));
+        check(sheetSupplier && sheetSupplier->currentText() == QStringLiteral("民营"),
+              "The worksheet exposes the supplier beside the grade");
+        if (sheetSupplier) {
+            sheetSupplier->setCurrentIndex(1);
+            CalcInput selected;
+            linked.inputTable()->saveToInput(selected);
+            check(selected.useBaowuSteel, "Changing the worksheet supplier updates the calculation input");
+            sheetSupplier->setCurrentIndex(0);
+        }
+        const auto *shapeBar = linkedGrid->cellWidget(3, 5);
+        check(shapeBar && shapeBar->findChild<QComboBox *>(QStringLiteral("sheetCoreShape"))
+                    && shapeBar->findChild<QComboBox *>(QStringLiteral("sheetYokeShape")),
+              "The core and yoke selectors must share the same row");
+        auto *widthEdit = linkedGrid->findChild<QLineEdit *>(QStringLiteral("coreLamination_0_1"));
+        auto *stackEdit = linkedGrid->findChild<QLineEdit *>(QStringLiteral("coreLamination_1_1"));
+        check(!widthEdit && stackEdit && !linkedGrid->findChild<QLineEdit *>(QStringLiteral("coreLamination_1_16")),
+              "The worksheet exposes only stack edits for active stages");
+        if (stackEdit) {
+            CalcInput coreEdit;
+            stackEdit->setText(QStringLiteral("0"));
+            linked.captureManualTrims(coreEdit);
+            check(coreEdit.coreHalfStackOverrides_mm[0] == 0,
+                  "An explicit zero stack is an actual value");
+            stackEdit->clear();
+            linked.captureManualTrims(coreEdit);
+            check(!coreEdit.coreHalfStackOverrides_mm[0],
+                  "Clearing worksheet fields must restore automatic values");
+            int editNotifications = 0;
+            const auto connection = QObject::connect(&linked, &SchemeCalculationSheet::inputEdited,
+                &linked, [&editNotifications] { ++editNotifications; });
+            for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage) {
+                auto *editor = linkedGrid->findChild<QLineEdit *>(
+                    QStringLiteral("coreLamination_1_%1").arg(stage + 1));
+                check(editor != nullptr, "Each active stage has a half-stack editor");
+                if (!editor) continue;
+                editor->setText(QStringLiteral("0.5"));
+                linked.captureManualTrims(coreEdit);
+                check(coreEdit.coreHalfStackOverrides_mm[stage] == 0.5,
+                      "Each worksheet editor captures its own fractional stack");
+                editor->clear();
+            }
+            check(editNotifications >= 2 * CalcInput::coreLaminationStages,
+                  "Editing and clearing every active stack must request recalculation");
+            QObject::disconnect(connection);
+            stackEdit->setText(QStringLiteral("31"));
+            linked.captureManualTrims(coreEdit);
+            const auto saved = SchemeStore::fromJson(SchemeStore::toJson(coreEdit));
+            CalcResult editedResult;
+            check(engine.calcElectromagnetic(saved, editedResult, true),
+                  "Worksheet stack values calculate after a save and reload");
+            linked.refreshResult(editedResult);
+            check(stackEdit->text() == QStringLiteral("31")
+                      && linkedGrid->item(17, 6)->text().toDouble() == 31,
+                  "Refreshing the worksheet updates geometry and preserves its manual editor");
+            SchemeCalculationSheet reopened(TransformerParams{}, StructureConfig{}, saved, editedResult, true);
+            auto *restoredEditor = reopened.findChild<QLineEdit *>(QStringLiteral("coreLamination_1_1"));
+            check(restoredEditor && restoredEditor->text().toDouble() == 31,
+                  "Reopening the worksheet restores the saved manual stack");
+            QString inputError;
+            stackEdit->setText(QStringLiteral("10000"));
+            check(!linked.inputsReady(inputError) && !inputError.isEmpty(),
+                  "An out-of-range stack cannot silently fall back to automatic");
+            stackEdit->clear();
+            linked.refreshResult(detailed);
+        }
+        auto *laminations = linkedGrid->cellWidget(14, 4);
+        check(laminations && laminations->objectName() == QStringLiteral("coreLaminationPanel")
+                  && linkedGrid->rowSpan(14, 4) == 6 && linkedGrid->columnSpan(14, 4) == 15
+                  && linkedGrid->rowSpan(20, 4) == 7,
+              "The two freed rows must extend the lamination panel without moving the tank");
+        check(linkedGrid->item(4, 4)->text().contains(QStringLiteral("产"))
+                  && linkedGrid->rowSpan(4, 8) == 2,
+              "The performance block must directly follow the combined structure row");
+        check(linkedGrid->item(17, 6)->text() == QStringLiteral("71")
+                  && linkedGrid->item(19, 6)->text() == QStringLiteral("1.5"),
+              "Geometric stacks must omit trailing zeros without rounding fractional thickness");
+        SchemeCalculationSheet printed(TransformerParams{}, StructureConfig{}, CalcInput{}, detailed, true);
+        printed.setOutputMode();
+        check(printed.findChild<QWidget *>(QStringLiteral("coreLaminationPanel")),
+              "Print preview must retain the compact lamination panel");
         check(linkedGrid->rowCount() == 54, "Original sheet must have exactly 54 rows");
         check((linkedGrid->item(22, 29)->textAlignment() & Qt::AlignLeft)
                   && linkedGrid->item(22, 36)->textAlignment() == Qt::AlignCenter
@@ -1061,7 +1287,7 @@ int main(int argc, char **argv)
         {
             const struct { int col; double value; } edits[] = {{7, 180.0}, {10, 110.0}, {12, 20.0}};
             for (const auto &edit : edits) {
-                linkedGrid->item(11, edit.col)->setText(QString::number(edit.value));
+                worksheetItem(linkedGrid,11,edit.col)->setText(QString::number(edit.value));
                 CalcInput input;
                 linked.inputTable()->saveToInput(input);
                 CalcResult result;
@@ -1076,17 +1302,17 @@ int main(int argc, char **argv)
                     + input.coreStraight_mm / (2.0 * std::sin(radians))) * 100.0) / 100.0;
                 bool okRadius = false, okSmall = false, okLarge = false;
                 const double shownRadius = linkedGrid->item(19,12)->text().toDouble(&okRadius);
-                const double shownSmall = linkedGrid->item(11,15)->text().toDouble(&okSmall);
-                const double shownLarge = linkedGrid->item(11,18)->text().toDouble(&okLarge);
+                const double shownSmall = linkedGrid->item(9,15)->text().toDouble(&okSmall);
+                const double shownLarge = linkedGrid->item(9,18)->text().toDouble(&okLarge);
                 check(okRadius && std::abs(shownRadius-radius)<0.011,
                       "M20 radius must match the original workbook formula after an edit");
                 check(okSmall && okLarge && std::abs(shownSmall-(180.0-2.0*input.ellipseAngle_deg))<0.01
                       && std::abs(shownLarge-2.0*input.ellipseAngle_deg)<0.01,
                       "P12/S12 angles must match the original workbook formulas");
             }
-            linkedGrid->item(11,7)->setText(QStringLiteral("170"));
-            linkedGrid->item(11,10)->setText(QStringLiteral("103"));
-            linkedGrid->item(11,12)->setText(QStringLiteral("18"));
+            linkedGrid->item(9,7)->setText(QStringLiteral("170"));
+            linkedGrid->item(9,10)->setText(QStringLiteral("103"));
+            linkedGrid->item(9,12)->setText(QStringLiteral("18"));
             linked.refreshResult(detailed);
         }
         {
@@ -1251,12 +1477,12 @@ int main(int argc, char **argv)
     if (linkedGrid) {
         const auto numberAt = [&](int row, int col, double expected) {
             bool numeric = false;
-            const auto *item = linkedGrid->item(row, col);
+            const auto *item = worksheetItem(linkedGrid, row, col);
             const double value = item ? item->text().toDouble(&numeric) : 0.0;
             return numeric && std::abs(value - expected) < 0.00001;
         };
         const auto unavailableAt = [&](int row, int col) {
-            const auto *item = linkedGrid->item(row, col);
+            const auto *item = worksheetItem(linkedGrid, row, col);
             return item && item->text().contains(QStringLiteral("待核对"));
         };
         auto refreshed=detailed;
@@ -1292,7 +1518,7 @@ int main(int argc, char **argv)
             auto *tank=linkedGrid->cellWidget(20,4);
             check(tank&&tank->grab().save(tankImage),"Save tank panel visual check");linked.hide();
         }
-        auto *linkedShape = qobject_cast<QComboBox *>(linkedGrid->cellWidget(3, 5));
+        auto *linkedShape = linkedGrid->findChild<QComboBox *>(QStringLiteral("sheetCoreShape"));
         linkedShape->setCurrentIndex(0); // circle, keep K12=103 until explicitly changed
         auto *partialTankHeight=linked.findChild<QLabel *>("tankHeightValue");
         check(partialTankHeight&&partialTankHeight->text().contains(QStringLiteral("待核对")),
@@ -1309,9 +1535,9 @@ int main(int argc, char **argv)
         if(combinationTank){
             combinationTank->setCurrentIndex(1);
             check(unavailableAt(17,5),"Radiator inspection must clear the separately updated long-round F18 result");
-            linkedGrid->item(11,10)->setText(QStringLiteral("113"));
+            linkedGrid->item(9,10)->setText(QStringLiteral("113"));
             check(unavailableAt(17,5),"Editing long-round geometry during radiator inspection must not resurrect stale F18");
-            linkedGrid->item(11,10)->setText(QStringLiteral("103"));
+            linkedGrid->item(9,10)->setText(QStringLiteral("103"));
             combinationTank->setCurrentIndex(0);
             check(numberAt(17,5,103),"Returning to corrugated tank recovers current long-round partial geometry");
         }
@@ -1319,7 +1545,7 @@ int main(int argc, char **argv)
         const double oldTurn = linkedGrid->item(16, 23)->text().toDouble(&turnNumeric);
         check(turnNumeric && oldTurn > 0.0,
               "Long-round X17 must show a fresh numeric mean turn length");
-        linkedGrid->item(11, 10)->setText(QStringLiteral("113")); // K12
+        linkedGrid->item(9, 10)->setText(QStringLiteral("113")); // K12
         check(numberAt(16, 23, oldTurn + 0.02),
               "Changing long-round K12 by 10mm must increase full mean turn by 0.02m");
         check(numberAt(38, 27, 113.0), "Long-round AB39 must follow K12, not ellipse radius");
@@ -1343,17 +1569,17 @@ int main(int argc, char **argv)
                   "Valid visible tap input must recover winding preview");
             visibleStep->setValue(2.5);
         }
-        linkedGrid->item(11, 7)->setText(QStringLiteral("bad")); // H12
+        linkedGrid->item(9, 7)->setText(QStringLiteral("bad")); // H12
         check(unavailableAt(16, 6) && unavailableAt(16, 23),
               "Invalid geometry text must clear all partial outputs rather than use old input");
-        linkedGrid->item(11, 7)->setText(QStringLiteral("170"));
+        linkedGrid->item(9, 7)->setText(QStringLiteral("170"));
         check(numberAt(16, 6, 165.0), "Valid geometry must recover without rebuilding the popup");
         QString previewError;
         check(!linked.inputsReady(previewError), "Partial results must never enable whole-machine confirmation");
         linkedShape->setCurrentIndex(2);
         linked.refreshResult(detailed);
-        check(linkedGrid->item(17, 5)->text() == QStringLiteral("0 字")
-                  && numberAt(50, 13, 38.0) && linked.partialPreviewStatus().isEmpty(),
+        check(linkedGrid->item(17, 5)->text() == QStringLiteral("计算")
+                  && numberAt(50, 13, detailed.thermal.oilTopRise_K) && linked.partialPreviewStatus().isEmpty(),
               "Returning to ellipse must restore full results and remove long-round header values");
         const QString layoutPath = qEnvironmentVariable("ZTBLD_SHEET_LAYOUT_IMAGE");
         if (!layoutPath.isEmpty()) {

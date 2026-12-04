@@ -6,6 +6,9 @@
 #include <QString>
 #include <QVector>
 #include <QJsonDocument>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <optional>
 
 struct SteelCurvePoint {
     double b = 0.0;        // 磁密 T
@@ -54,6 +57,7 @@ public:
     const QVector<SteelCurve> &steelCurves() const { return m_steelCurves; }
     // 内置曲线磁密闭区间；无数据或无效顺序返回false，不推测范围。
     bool steelCurveRange(const QString &grade, double &minT, double &maxT) const;
+    bool steelMagnetizationRange(const QString &grade, double &minT, double &maxT) const;
     // 空字符串表示允许内插（含端点），否则为缺数据/非法值/越界原因。
     QString steelCurveLookupError(const QString &grade, double bT) const;
 
@@ -62,6 +66,21 @@ public:
     bool steelLossPerKgInterp(const QString &grade, double bT, double &wPerKg) const;
     // 磁密 → 磁化容量 VA/kg（插值），越界返回false，不取端点替代。
     bool steelMagnetizationPerKgInterp(const QString &grade, double bT, double &vaPerKg) const;
+
+    enum class SteelSupplier { BaowuShougang, Private };
+    static bool baowuSteelAvailable(const QString &grade);
+    struct EnterpriseSteelMaterial {
+        double stackFactor;
+        double pricePerKg;
+        std::optional<double> craftFactor;
+    };
+    // 企业表查 50 Hz 铁损，支持已确认的牌号对应关系，不提供 VA/kg。
+    static bool enterpriseSteelLossPerKg(const QString &grade, double bT, double &wPerKg);
+    static std::optional<EnterpriseSteelMaterial> enterpriseSteelMaterial(
+        const QString &grade, SteelSupplier supplier, double capacityKVA);
+    static QJsonObject enterpriseSteelData(const QString &grade);
+    static QStringList enterpriseSteelGrades();
+    QStringList steelGradeChoices() const;
 
     // ---- 性能标准值 ----
     // 容量 → 空载电流标准 %
@@ -72,6 +91,9 @@ public:
     bool coreWidths(double ref, QVector<double> &widths) const;
     // 参考值 → 轭片基数（M..P，使用时按 +90/+80/+60/+0 偏移）
     bool coreYokeBase(double ref, QVector<double> &yokeBase) const;
+    // 企业《铁心片宽OK》：首列为 H12，其余 15 列为最终片宽。档间插值后取整。
+    static const QJsonArray &ellipseCoreWidthTable();
+    static bool ellipseCoreWidths(double diameter, QVector<double> &widths);
 
     // ---- 波纹油箱系数 ----
     // 波纹深 → Ks / Kp

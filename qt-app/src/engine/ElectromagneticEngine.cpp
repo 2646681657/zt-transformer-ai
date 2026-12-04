@@ -17,11 +17,37 @@
 // ============================================================================
 namespace {
 
+auto applyEnterpriseSteelDefaults(CalcInput &input)
+{
+    input.useBaowuSteel = input.useBaowuSteel && DesignDatabase::baowuSteelAvailable(input.steelGrade);
+    auto material = DesignDatabase::enterpriseSteelMaterial(
+        input.steelGrade, input.useBaowuSteel ? DesignDatabase::SteelSupplier::BaowuShougang
+                                            : DesignDatabase::SteelSupplier::Private, input.capacity_kVA);
+    if (material) {
+        input.stackFactor = material->stackFactor;
+        if (!input.useCustomSteelPrice) input.steelPricePerKg = material->pricePerKg;
+        if (material->craftFactor)
+            input.coreLossCraftCoef = input.yokeLossCraftCoef = *material->craftFactor;
+    } else if (!input.useCustomSteelPrice) {
+        input.steelPricePerKg = 17.0;
+    }
+    return material;
+}
+
 // Excel ROUND(x, n)：四舍五入（half away from zero）
 double excelRound(double x, int n)
 {
     const double f = std::pow(10.0, n);
-    return std::round(x * f) / f;
+    double scaled = x * f;
+    double integral = 0.0;
+    const double fraction = std::modf(scaled, &integral);
+    if (std::abs(fraction) > 0.0 && std::abs(fraction) < 0.5) {
+        const double half = integral + std::copysign(0.5, scaled);
+        // Division can leave an exact decimal tie one representable value below
+        // the half-integer (for example 2*1.5/5/0.2/2). Match Excel at that tie.
+        if (std::nextafter(scaled, half) == half) scaled = half;
+    }
+    return std::round(scaled) / f;
 }
 
 // Excel INT(x)：向下取整
@@ -346,11 +372,6 @@ void calcCoreGeometry(EmCtx &c)
 {
     const CalcInput &in = *c.in;
     const auto areaError=in.designAreaInputError();if(!areaError.isEmpty()){c.fail(areaError);return;}
-    const auto widthError=in.coreWidthOffsetError();
-    if(!widthError.isEmpty()){c.fail(widthError);return;}
-    if(c.out->sheetDetailsSnapshotAvailable)
-        for(int i=15;i<20;++i)
-            rememberSheetValue(*c.out,qPrintable(QStringLiteral("CoreReservedWidthOffset%1").arg(i+1)),in.coreWidthOffsets_mm[i],4);
     const double D = in.coreDiameter_mm;          // H12
     const double Ls = in.coreStraight_mm;         // K12
     const double ang = in.ellipseAngle_deg;       // M12
@@ -365,109 +386,62 @@ void calcCoreGeometry(EmCtx &c)
     c.minorAngle_deg = 2.0 * ang;
     c.halfMinor_mm = c.minorAxis_mm / 2.0;
 
-    // 叠积片宽（G17..S17）：叠积表阶梯查 + 列偏移
-    DesignDatabase &db = DesignDatabase::instance();
+    // 企业片宽表按输入直径 H12 查档。短轴仅参与椭圆几何计算。
     QVector<double> widths;
-    if (!db.coreWidths(c.minorAxis_mm, widths) || widths.size() < 11) {
-        c.fail(QStringLiteral("叠积表中未找到短轴长 %1 的片宽数据").arg(c.minorAxis_mm));
+    if (!DesignDatabase::ellipseCoreWidths(D, widths)
+            || widths.size() != CalcInput::coreLaminationStages) {
+        c.fail(QStringLiteral("铁芯直径 %1 mm 无对应的企业片宽数据（表内范围 70–365 mm）。").arg(D));
         return;
     }
-    // 计算单 G17..S17 的列偏移（B..L 列，G17 无偏移）
-    // 轭片基数（F19..I19，M..P 列偏移 90/80/60/0）
-    QVector<double> yokeBase;
-    if(!db.coreYokeBase(c.minorAxis_mm,yokeBase)||yokeBase.size()<4){
-        c.fail(QStringLiteral("叠积表缺少当前尺寸的补充片基数，不能沿用旧片宽。"));return;
+    double previousWidth = std::numeric_limits<double>::infinity();
+    for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage) {
+        const double width = widths.at(stage);
+        if (!std::isfinite(width) || width < 0.0 || width > previousWidth || (stage == 0 && width == 0.0)) {
+            c.fail(QStringLiteral("第%1级片宽无效：首级须为正，后一级片宽不能大于前一有效级。").arg(stage + 1));
+            return;
+        }
+        c.lamWidth[stage] = width;
+        if (width > 0.0) previousWidth = width;
+        if (c.out->sheetDetailsSnapshotAvailable) {
+            rememberSheetValue(*c.out, qPrintable(QStringLiteral("CoreWidthBase%1").arg(stage + 1)), width, 4);
+            rememberSheetValue(*c.out, qPrintable(QStringLiteral("CoreFinalWidth%1").arg(stage + 1)), width, 4);
+        }
     }
-    const auto setWidth=[&](int index,double base){
-        const double width=base+in.coreWidthOffsets_mm[index];
-        if(!std::isfinite(base)||!std::isfinite(width)||width<0.0){
-            c.fail(QStringLiteral("第%1级查表基数加片宽修正后为负或无效。").arg(index+1));return false;
-        }
-        c.lamWidth[index]=width;
-        if(c.out->sheetDetailsSnapshotAvailable){
-            rememberSheetValue(*c.out,qPrintable(QStringLiteral("CoreWidthBase%1").arg(index+1)),base,4);
-            rememberSheetValue(*c.out,qPrintable(QStringLiteral("CoreWidthOffset%1").arg(index+1)),in.coreWidthOffsets_mm[index],4);
-            rememberSheetValue(*c.out,qPrintable(QStringLiteral("CoreFinalWidth%1").arg(index+1)),width,4);
-        }
-        return true;
+    const auto contour = [&](int stage) {
+        const double halfWidth = c.lamWidth[stage] / 2.0;
+        const double offset = halfWidth + c.yokeFlat_mm;
+        const double major = std::sqrt(c.majorR_mm * c.majorR_mm - offset * offset);
+        return stage == 0 || major <= c.junctionH_mm
+            ? major : std::sqrt((D / 2.0) * (D / 2.0) - halfWidth * halfWidth) + Ls / 2.0;
     };
-
-    for (int i = 0; i < 11; ++i) {
-        if(!setWidth(i,widths[i]))return;
-    }
-    for (int i = 0; i < 4 && i + 11 < 16; ++i) {
-        if(!setWidth(11+i,yokeBase[i]))return;
-    }
-    c.lamWidth[15] = 0.0;
-
-    // 叠厚递推（G18..S18）：小圆弧段用大圆半径，超出交接高切换小圆+直线段
+    // 各级先按轮廓和前级实际采用的累计叠厚计算。保留原补充片工艺输入。
     double acc = 0.0;
-    for (int i = 0; i < 11; ++i) {
-        // M18:S18 explicitly return zero for zero width; earlier columns do not.
-        if(i>=6 && c.lamWidth[i]==0.0){c.stack[i]=0.0;continue;}
-        const double halfW = c.lamWidth[i] / 2.0;
-        const double t = std::sqrt(c.majorR_mm * c.majorR_mm
-                                   - (halfW + c.yokeFlat_mm) * (halfW + c.yokeFlat_mm));
-        double cand;
-        if (i == 0 || t <= c.junctionH_mm) {
-            cand = t;
-        } else {
-            cand = std::sqrt((D / 2.0) * (D / 2.0) - halfW * halfW) + Ls / 2.0;
-        }
-        // 几何无解防护：sqrt 负参时两个分支都会得到 NaN——片宽塞不进椭圆，
-        // 典型原因是直径与直线段长/叠积表严重失配（如直径改得过小）
-        if (!std::isfinite(cand)) {
-            c.fail(QStringLiteral("第 %1 级叠积片宽 %2 mm 超出椭圆几何范围："
-                                  "铁芯直径 %3 mm 与直线段长 %4 mm 不匹配，请调整")
-                      .arg(i + 1).arg(c.lamWidth[i]).arg(D).arg(Ls));
+    for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage) {
+        const double width = c.lamWidth[stage];
+        const double maximum = width == 0.0 ? 0.0 : excelRound(contour(stage) - acc, 0);
+        if (!std::isfinite(maximum) || maximum < 0.0) {
+            c.fail(QStringLiteral("第%1级片宽 %2 mm 与椭圆几何或前级累计叠厚不匹配。")
+                       .arg(stage + 1).arg(width));
             return;
         }
-        const double d = excelRound(cand - acc, 0);
-        if (d < -0.5) {   // 容差 0.5 防四舍五入误报；负叠厚物理不可行
-            c.fail(QStringLiteral("第 %1 级叠厚为负（%2 mm）：椭圆几何随叠积级数收缩，"
-                                  "请检查铁芯直径 %3 mm 与直线段长 %4 mm 的匹配")
-                      .arg(i + 1).arg(d).arg(D).arg(Ls));
+        double stack = maximum;
+        if (width > 0.0) {
+            if (stage == 11 && !in.yokePiece1Auto) stack = in.yokePiece1Stack_mm;
+            if (stage == 12) stack = in.yokePiece2Stack_mm;
+            if (stage == 13) stack = in.yokePiece3Stack_mm;
+        }
+        const auto &overrideStack = in.coreHalfStackOverrides_mm[stage];
+        stack = overrideStack.value_or(stack);
+        if (!std::isfinite(stack) || stack < 0.0 || (overrideStack && stack > maximum + 1e-8)) {
+            c.fail(QStringLiteral("第%1级叠厚不符合当前片宽的几何范围。").arg(stage + 1));
             return;
         }
-        c.stack[i] = d;
-        acc += d;
+        c.stack[stage] = stack;
+        acc += stack;
     }
-    // Sheet1 D16引用F20，D17/D18是手填；不将G20/H20套入后两项。
-    if (in.yokePiece1Auto) {
-        const double halfW = c.lamWidth[11] / 2.0; // F19/2，不能固定写45
-        double automatic = 0.0;
-        if (c.lamWidth[11] != 0.0) {
-            const double t = std::sqrt(c.majorR_mm * c.majorR_mm
-                - (halfW + c.yokeFlat_mm) * (halfW + c.yokeFlat_mm));
-            const double candidate = t <= c.junctionH_mm ? t
-                : std::sqrt((D / 2.0) * (D / 2.0) - halfW * halfW) + Ls / 2.0;
-            if (!std::isfinite(t) || !std::isfinite(candidate)) {
-                c.fail(QStringLiteral("宽90补充片自动叠厚几何无解，请调整铁芯尺寸或选手工模式核对"));
-                return;
-            }
-            automatic = excelRound(candidate - acc, 0); // F20，减11级已取整叠厚之和
-            if (automatic < 0.0) {
-                c.fail(QStringLiteral("宽90补充片自动叠厚为负（%1mm），不能用于计算").arg(automatic));
-                return;
-            }
-        }
-        c.stack[11] = automatic;
-    } else {
-        c.stack[11] = in.yokePiece1Stack_mm;
-    }
-    c.stack[12] = in.yokePiece2Stack_mm;
-    c.stack[13] = in.yokePiece3Stack_mm;
-    for (int i = 11; i <= 13; ++i) {
-        if (!std::isfinite(c.stack[i]) || c.stack[i] < 0.0) {
-            c.fail(QStringLiteral("T形轭补充片叠厚必须为非负有效数值"));
-            return;
-        }
-    }
-    c.out->core.yokePiece1Auto = in.yokePiece1Auto;
+    c.out->core.yokePiece1Auto = in.yokePiece1Auto && !in.coreHalfStackOverrides_mm[11];
     c.out->core.yokePiece1Stack_mm = c.stack[11];
     c.out->core.yokePiece1Width_mm = c.lamWidth[11];
-    c.stack[14] = 0.0;
-    c.stack[15] = 0.0;
 
     // 轭片宽（Sheet1 C 列）：C6..C8 工艺放大（<180 的前 yokeWidenStages 级抬到 yokeWidenTo）
     for (int i = 0; i < 16; ++i) {
@@ -500,7 +474,7 @@ void calcCoreGeometry(EmCtx &c)
     c.yokeArea_cm2 = sumYoke * in.stackFactor / 100.0;
     // 原表F14可选择线圈型式D39，不能与重量表D23或实际I24混用。
 
-    if(c.out->sheetDetailsSnapshotAvailable)c.out->calculationSheetNotes.insert(QStringLiteral("F14"),QStringLiteral("统一按默认几何叠厚计算设计截面。"));
+    if(c.out->sheetDetailsSnapshotAvailable)c.out->calculationSheetNotes.insert(QStringLiteral("F14"),QStringLiteral("按各级当前采用的片宽和半叠厚计算设计截面。"));
     c.out->core.coreArea_cm2 = c.coreArea_cm2;
     c.out->core.yokeArea_cm2 = c.yokeArea_cm2;
     c.out->core.majorRadius_mm = c.majorR_mm;
@@ -532,17 +506,22 @@ void calcWindingLayout(EmCtx &c)
 
     // 高压匝数（V8/Y8/AA8）
     c.hvTurnsRated = excelRound(c.vPhaseRated_V / et, 0);
-    c.hvTurnsMin = excelRound(c.vPhaseMin_V / et, 0);
-    const double baseMaxTurns=excelRound(c.vPhaseMax_V / et,0);
-    const double adjustedMaxTurns=baseMaxTurns+in.hvMaxTurnsAdjust;
-    if(!std::isfinite(adjustedMaxTurns)||adjustedMaxTurns<=0
-            ||adjustedMaxTurns>std::numeric_limits<int>::max()||adjustedMaxTurns<c.hvTurnsRated){
-        c.fail(QStringLiteral("修正后高压最大匝数必须为有效正整数，且不能小于额定匝数。"));return;
+    const auto &trims = in.windingTrims;
+    const double baseMinTurns = excelRound(c.vPhaseMin_V / et, 0);
+    const double baseMaxTurns = excelRound(c.vPhaseMax_V / et, 0);
+    const double adjustedMaxTurns = baseMaxTurns + trims.maxTap;
+    const double adjustedMinTurns = baseMinTurns + trims.minTap;
+    if (!std::isfinite(adjustedMaxTurns) || adjustedMaxTurns <= 0
+        || adjustedMaxTurns > std::numeric_limits<int>::max() || adjustedMaxTurns < c.hvTurnsRated
+        || !std::isfinite(adjustedMinTurns) || adjustedMinTurns <= 0 || adjustedMinTurns > c.hvTurnsRated) {
+        c.fail(QStringLiteral("微调后，高压分接匝数必须满足最大档 ≥ 额定档 ≥ 最小档 > 0。"));
+        return;
     }
-    c.hvTurnsMax=static_cast<int>(adjustedMaxTurns);
+    c.hvTurnsMax = static_cast<int>(adjustedMaxTurns);
+    c.hvTurnsMin = static_cast<int>(adjustedMinTurns);
     if(c.out->sheetDetailsSnapshotAvailable){
         rememberSheetValue(*c.out,"HVMaxTurnsBase",baseMaxTurns,0);
-        rememberSheetValue(*c.out,"HVMaxTurnsAdjust",in.hvMaxTurnsAdjust,0);
+        rememberSheetValue(*c.out,"HVMaxTurnsAdjust",trims.maxTap,0);
     }
     c.out->winding.hvTurnsMax = c.hvTurnsMax;
     c.out->winding.hvTurnsRated = c.hvTurnsRated;
@@ -578,7 +557,19 @@ void calcWindingLayout(EmCtx &c)
         : (hvDuct[4] == 0.0) ? excelInt(w12 / 5.0)
         : excelInt(w12 / 6.0);
     c.ductLayerIdx[4] = (hvDuct[4] == 0.0) ? 0 : excelInt(w12 / 8.0);
-
+    if (trims.hvDuctLayers != std::array<int, 5>{}) {
+        qint64 usedLayers = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (hvDuct[i] == 0.0 && trims.hvDuctLayers[i] == 0) continue;
+            const qint64 layers = qint64(c.ductLayerIdx[i]) + trims.hvDuctLayers[i];
+            if (hvDuct[i] == 0.0 || layers <= 0 || usedLayers + layers >= w12) {
+                c.fail(QStringLiteral("高压第 %1 油道：仅能微调启用的油道，各段层数须为正且最外段至少保留一层。").arg(i + 1));
+                return;
+            }
+            c.ductLayerIdx[i] = int(layers);
+            usedLayers += layers;
+        }
+    }
 
     // 圆线按原表O/P/Q列查表，首版只接受表内规格。扁线沿用原有增厚。
     WireSpec roundSpec;
@@ -701,6 +692,21 @@ void calcWindingLayout(EmCtx &c)
                             || lvDuct[2] == 0.0 || lvDuct[3] == 0.0
                             || lvDuct[4] == 0.0)
         ? 0 : excelInt(turns / 6.0);
+    if (trims.lvDuctTurns != std::array<int, 5>{}) {
+        qint64 usedTurns = 0;
+        bool activeSegment = true;
+        for (int i = 0; i < 5; ++i) {
+            activeSegment = activeSegment && lvDuct[i] > 0.0;
+            if (!activeSegment && trims.lvDuctTurns[i] == 0) continue;
+            const qint64 segmentTurns = qint64(c.lvSegmentTurns[i]) + trims.lvDuctTurns[i];
+            if (!activeSegment || segmentTurns <= 0 || usedTurns + segmentTurns >= turns) {
+                c.fail(QStringLiteral("低压第 %1 段：仅能微调启用的油道前匝数，各段匝数须为正且最后一段至少保留一匝。").arg(i + 1));
+                return;
+            }
+            c.lvSegmentTurns[i] = int(segmentTurns);
+            usedTurns += segmentTurns;
+        }
+    }
     // 平均匝长几何（AB36/AB39/AK33/AK34/AK36/AK39）
     // P12/S12 为角度分数（144/180、36/180）：Excel 弧长 = π×半径×角度/180
     const bool elliptical = in.coreShape == StructureConfig::Ellipse;
@@ -884,7 +890,12 @@ void calcTankGeometry(EmCtx &c)
     // 中心距 B49（椭圆形走第二分支）
     const double gap = (in.hvRated_kV < 12.0) ? 7.0
                        : (in.hvRated_kV < 24.0) ? 14.0 : 19.0;
-    c.centerDist_mm = excelCeiling((c.bChainFull_mm + gap) / 5.0, 1.0) * 5.0 + in.centerDistanceAllowance_mm;
+    c.centerDist_mm = excelCeiling((c.bChainFull_mm + gap) / 5.0, 1.0) * 5.0
+        + in.centerDistanceAllowance_mm + in.phaseClearanceTrim_mm;
+    if (!std::isfinite(c.centerDist_mm) || c.centerDist_mm <= c.bChainFull_mm) {
+        c.fail(QStringLiteral("微调后的相间净距必须大于 0 mm。"));
+        return;
+    }
 
     // 油箱宽 F25 = D51 + D52 + F24（侧净空）
     const double d51 = excelRound(
@@ -988,7 +999,8 @@ void calcCoreWeights(EmCtx &c)
         const double baseSheets = i == 0
             ? std::ceil(D / U2 / J2 / 2.0) * 2.0
             : excelRound(2.0 * D / U2 / J2 / 2.0, 0) * 2.0;
-        const double sheets = baseSheets + in.coreSheetCountAdjust[i];
+        const bool disabled = i < CalcInput::coreLaminationStages && in.coreHalfStackOverrides_mm[i] == 0.0;
+        const double sheets = disabled ? 0.0 : baseSheets + in.coreSheetCountAdjust[i];
         // A zero-thickness geometric stage may legitimately have zero sheets.
         // Do not turn inactive stages into errors when diameter selects another table row.
         if (!std::isfinite(sheets) || sheets < 0.0 || (sheets == 0.0 && D > 0.0)) {
@@ -1053,21 +1065,23 @@ void calcCoreWeights(EmCtx &c)
 
     // 单位铁损插值（I26/O26）
     DesignDatabase &db = DesignDatabase::instance();
+    const bool enterprise = DesignDatabase::enterpriseSteelMaterial(
+        in.steelGrade, DesignDatabase::SteelSupplier::Private, in.capacity_kVA).has_value();
+    if (!enterprise && !DesignDatabase::enterpriseSteelData(in.steelGrade).isEmpty()) {
+        c.fail(QStringLiteral("牌号 %1 缺少叠片系数、工艺系数或单价数据。").arg(in.steelGrade));
+        return;
+    }
     // 按实际进入查表的取整后磁密检查；设计磁密与实际心柱磁密并非同一值。
     const double bDesign = excelRound(et * 450.0 / c.coreArea_cm2 / 10.0, 3);
-    for (const auto &lookup : {qMakePair(QStringLiteral("心柱单位铁损 I26"), bCore),
-                               qMakePair(QStringLiteral("铁轭单位铁损 O26"), bYoke),
-                               qMakePair(QStringLiteral("磁化容量 J16"), bDesign)}) {
-        const QString error = db.steelCurveLookupError(in.steelGrade, lookup.second);
-        if (!error.isEmpty()) {
-            c.fail(lookup.first + QStringLiteral("：") + error);
-            return;
-        }
-    }
     double wCore = 0.0, wYoke = 0.0, vaKg = 0.0;
-    if (!db.steelLossPerKgInterp(in.steelGrade, bCore, wCore)
-        || !db.steelLossPerKgInterp(in.steelGrade, bYoke, wYoke)) {
-        c.fail(QStringLiteral("硅钢曲线中未找到牌号 %1 的损耗数据").arg(in.steelGrade));
+    const auto lookupLoss = [&](double flux, double &loss) {
+        return enterprise ? DesignDatabase::enterpriseSteelLossPerKg(in.steelGrade, flux, loss)
+                          : db.steelLossPerKgInterp(in.steelGrade, flux, loss);
+    };
+    if (!lookupLoss(bCore, wCore) || !lookupLoss(bYoke, wYoke)) {
+        c.fail(enterprise
+            ? QStringLiteral("牌号 %1 的心柱或铁轭磁密超出企业铁损表范围（1.05–1.80 T）。").arg(in.steelGrade)
+            : QStringLiteral("硅钢曲线中未找到牌号 %1 的损耗数据").arg(in.steelGrade));
         return;
     }
     c.out->core.coreLossPerKg_W = wCore;
@@ -1082,12 +1096,19 @@ void calcCoreWeights(EmCtx &c)
     if(c.out->sheetDetailsSnapshotAvailable){
         rememberSheetValue(*c.out,"UnitIronLossMode",in.unitIronLossMode,0);
         rememberSheetValue(*c.out,"I26",wCore,6);rememberSheetValue(*c.out,"O26",wYoke,6);
-        c.out->calculationSheetNotes.insert(QStringLiteral("M10"),QStringLiteral("I26/O26按当前牌号及实际磁密曲线取值，再按分项重量与工艺系数计算。"));
+        c.out->calculationSheetNotes.insert(QStringLiteral("M10"), enterprise
+            ? QStringLiteral("单位铁损取企业50 Hz曲线，心柱及铁轭工艺系数取%1列。")
+                .arg(in.useBaowuSteel ? QStringLiteral("宝武首") : QStringLiteral("民营"))
+            : QStringLiteral("I26/O26按当前牌号及实际磁密曲线取值，再按分项重量与工艺系数计算。"));
     }
 
     // 磁化容量插值（J16，用设计磁密 F16）与空载电流（R16）
     if (!db.steelMagnetizationPerKgInterp(in.steelGrade, bDesign, vaKg)) {
-        c.fail(QStringLiteral("硅钢曲线中未找到牌号 %1 的有效磁化容量数据").arg(in.steelGrade));
+        double minT = 0.0, maxT = 0.0;
+        c.fail(db.steelMagnetizationRange(in.steelGrade, minT, maxT)
+            ? QStringLiteral("牌号 %1 的设计磁密 %2 T 超出励磁容量（VA/kg）范围 %3–%4 T。")
+                .arg(in.steelGrade).arg(bDesign).arg(minT).arg(maxT)
+            : QStringLiteral("牌号 %1 缺少有效的励磁容量（VA/kg）数据。").arg(in.steelGrade));
         return;
     }
     c.out->core.magCapacity_vaPerKg = excelRound(vaKg, 3);
@@ -1235,8 +1256,15 @@ void calcImpedance(EmCtx &c)
     const double q30 = std::fabs(c.ac30_mm - in.lvFoilWidth_mm) + c.hvSegmentGap_mm;
     c.out->impedance.axialDifference_mm = q30;
     const double q31 = std::max(c.ac30_mm, in.lvFoilWidth_mm);
-    const double q32 = excelRound(
+    const double baseKx = excelRound(
         1.0 + q30 / 2.0 / q31 * (1.0 + 0.5 * M_PI * q30 / c.lambda_mm), 2);
+    const double q32 = in.impedanceKxOverride
+        ? (*in.impedanceKxOverride == 0.0 ? baseKx : *in.impedanceKxOverride)
+        : excelRound(baseKx + in.impedanceKxTrim, 2);
+    if (!std::isfinite(q32) || q32 <= 0.0) {
+        c.fail(QStringLiteral("微调后的漏磁修正系数 Kx 必须大于 0。"));
+        return;
+    }
     const double q33 = excelRound((c.ac30_mm + in.lvFoilWidth_mm) / 2.0
                                       + c.lambda_mm / 3.0, 1);
 
@@ -1252,6 +1280,7 @@ void calcImpedance(EmCtx &c)
     c.out->impedance.leakArea_mm2 = leakArea;
     c.out->impedance.kx = q32;
     if (c.out->sheetDetailsSnapshotAvailable) {
+        rememberSheetValue(*c.out, "Q32", baseKx, 2);
         rememberSheetValue(*c.out, "Q29", q29, 1);
         rememberSheetValue(*c.out, "Q31", q31);
     }
@@ -1522,13 +1551,25 @@ void calcMassCost(EmCtx &c)
         ? ((H1 <= 315.0) ? 6.0 : (H1 <= 1000.0 ? 8.0 : 10.0))
         : ((H1 <= 200.0) ? 8.0 : (H1 <= 1000.0 ? 10.0 : 12.0));
     const double c12 = c12raw - 2.0;
-    const double q22 = 75.0;
-    const double c14 = ((kV <= 12.0) ? ((H1 <= 1000.0) ? 4.0 : 6.0) : ((H1 <= 630.0) ? 4.0 : 6.0));
+    const double q22 = in.tankRimOverride_mm.value_or(75.0 + in.tankRimTrim_mm);
+    if (!std::isfinite(q22) || q22 <= 0.0) {
+        c.fail(QStringLiteral("微调后的箱沿高度必须大于 0 mm。"));
+        return;
+    }
+    const double c14base = H1 <= (kV <= 12.0 ? 1000.0 : 630.0) ? 4.0 : 6.0;
+    const double c14 = c14base + in.tankWallTrim_mm;
     const double c15base = (kV <= 12.0)
         ? ((H1 <= 315.0) ? 4.0 : (H1 <= 1000.0 ? 6.0 : 8.0))
         : ((H1 <= 200.0) ? 4.0 : (H1 <= 1000.0 ? 6.0 : 10.0));
-    const double c15=c15base;
-    if(!std::isfinite(c15)||c15<=0){c.fail(QStringLiteral("修正后箱底厚度必须大于0。"));return;}
+    const double c15 = c15base + in.tankBottomTrim_mm;
+    if (!std::isfinite(c14) || c14 <= 0.0) {
+        c.fail(QStringLiteral("微调后的箱壁厚度必须大于 0 mm。"));
+        return;
+    }
+    if (!std::isfinite(c15) || c15 <= 0.0) {
+        c.fail(QStringLiteral("微调后的箱底厚度必须大于 0 mm。"));
+        return;
+    }
 
     const double H26 = c.tankLength_mm;
     const double F25 = c.tankWidth_mm;
@@ -1588,9 +1629,9 @@ void calcMassCost(EmCtx &c)
     c.out->mass.totalWeight_kg = totalWeight;
     if (c.out->sheetDetailsSnapshotAvailable) {
     rememberSheetValue(*c.out, "C12", c12, 0);
-    rememberSheetValue(*c.out, "C13 Q22", q22, 0);
-    rememberSheetValue(*c.out, "C14", c14, 0);
-    rememberSheetValue(*c.out, "C15", c15, 0);
+    rememberSheetValue(*c.out, "C13 Q22", q22, q22 == std::floor(q22) ? 0 : 2);
+    rememberSheetValue(*c.out, "C14", c14, c14 == std::floor(c14) ? 0 : 2);
+    rememberSheetValue(*c.out, "C15", c15, c15 == std::floor(c15) ? 0 : 2);
     rememberSheetValue(*c.out, "D12", d12, 0);
     rememberSheetValue(*c.out, "D13", d13, 0);
     rememberSheetValue(*c.out, "D14", d14, 0);
@@ -1610,7 +1651,7 @@ void calcMassCost(EmCtx &c)
     const double cuPrice = prices.copper;
     const double alPrice = prices.aluminum;
     c.out->cost.useCustomSteelPrice = in.useCustomSteelPrice;
-    c.out->cost.steelPricePerKg = in.useCustomSteelPrice ? in.steelPricePerKg : 17.0;
+    c.out->cost.steelPricePerKg = in.steelPricePerKg;
     c.out->cost.steelPriceGrade = in.steelGrade;
     // Match cost-sheet PrecisionAsDisplayed: integer-yuan line amounts, then sum.
     c.out->cost.steelCost = excelRound(excelRound(steelW * 1.05, 0) * c.out->cost.steelPricePerKg, 0);
@@ -1675,9 +1716,11 @@ void calcOilExpansionReference(EmCtx &c)
 // ============================================================================
 // 对外接口
 // ============================================================================
-ShapeBranchPreview ElectromagneticEngine::previewSegmentWinding(const CalcInput &input)
+ShapeBranchPreview ElectromagneticEngine::previewSegmentWinding(const CalcInput &rawInput)
 {
     ShapeBranchPreview preview;
+    CalcInput input = rawInput;
+    const auto material = applyEnterpriseSteelDefaults(input);
     if (input.hvCoilFormIdx != 2 || input.coreShape != StructureConfig::Ellipse
         || input.yokeShape != StructureConfig::TYoke) {
         preview.error = QStringLiteral("分段绕组联动目前仅覆盖椭圆心柱和T形轭。"); return preview;
@@ -1741,7 +1784,8 @@ ShapeBranchPreview ElectromagneticEngine::previewSegmentWinding(const CalcInput 
     QString thermalNote;
     CalcInput normalized = input;
     normalized.steelThickness_mm = CalcInput::thicknessFromSteelGrade(input.steelGrade);
-    bool validThermalInputs = normalized.steelThickness_mm > 0 && input.seamCount > 0
+    bool validThermalInputs = (!material || material->craftFactor.has_value())
+        && normalized.steelThickness_mm > 0 && input.seamCount > 0
         && input.waveDepth_mm > 0 && input.waveHeight_mm > 0 && input.wavePitch_mm > 0
         && std::isfinite(input.coreLossCraftCoef) && input.coreLossCraftCoef > 0
         && std::isfinite(input.yokeLossCraftCoef) && input.yokeLossCraftCoef > 0;
@@ -1802,7 +1846,7 @@ ShapeBranchPreview ElectromagneticEngine::previewSegmentWinding(const CalcInput 
     add("AK23",w.lvRadial_mm); add("AK43",w.mainDuct_mm);
     if (impedanceAvailable) {
         const auto &z = partial.impedance;
-        add("Q30",z.axialDifference_mm); add("Q32",z.kx); add("Q33",z.hx_mm);
+        add("Q30",z.axialDifference_mm); add("Q33",z.hx_mm);
         add("P43",z.reactanceDrop_pct); add("Q34",z.resistanceDrop_pct);
         add("Q35",z.combinedImpedance_pct); add("R10",z.impedance_pct); add("L10",w.loadLoss_W,0);
     }
@@ -1829,6 +1873,8 @@ ShapeBranchPreview ElectromagneticEngine::previewSegmentWinding(const CalcInput 
     }
     if (thermalAvailable) {
         add("M10", partial.core.noLoadLoss_W, 0); add("O16", partial.core.noLoadLoss_W, 0);
+        add("H16", partial.core.coreLossPerKg_W, 4);
+        add("M16", partial.core.coreLossCraftCoef, 3);
         add("N49", partial.thermal.oilRise_K, 1); add("N51", partial.thermal.oilTopRise_K, 1);
         add("Y54", partial.thermal.hvWindingRise_K, 1); add("AK52", partial.thermal.lvWindingRise_K, 1);
         thermalNote = QStringLiteral("空载损耗采用程序硅钢曲线插值；与计算单手填铁损可能不同。 ");
@@ -2003,8 +2049,10 @@ LvTurnsRecommendation ElectromagneticEngine::recommendLvTurns(const CalcInput &i
     return recommendationForArea(input, core.coreArea_cm2);
 }
 
-bool ElectromagneticEngine::previewCoreGeometry(const CalcInput &input, CoreResult &core, QString &error)
+bool ElectromagneticEngine::previewCoreGeometry(const CalcInput &rawInput, CoreResult &core, QString &error)
 {
+    CalcInput input = rawInput;
+    applyEnterpriseSteelDefaults(input);
     core = CoreResult();
     error = input.coreSelectionError();
     if (!error.isEmpty()) return false;
@@ -2045,10 +2093,18 @@ bool ElectromagneticEngine::calcElectromagnetic(const CalcInput &input, CalcResu
     return calcElectromagnetic(input, result, false);
 }
 
-bool ElectromagneticEngine::calcElectromagnetic(const CalcInput &input, CalcResult &result, bool captureSheetDetails)
+bool ElectromagneticEngine::calcElectromagnetic(const CalcInput &rawInput, CalcResult &result, bool captureSheetDetails)
 {
+    CalcInput input = rawInput;
     result = CalcResult();
     result.sheetDetailsSnapshotAvailable = captureSheetDetails;
+    const auto material = applyEnterpriseSteelDefaults(input);
+    if (material && !material->craftFactor) {
+        result.error = QStringLiteral("牌号 %1 的%2工艺系数未覆盖 %3 kVA。")
+            .arg(input.steelGrade, input.useBaowuSteel ? QStringLiteral("宝武首") : QStringLiteral("民营"))
+            .arg(input.capacity_kVA);
+        return false;
+    }
     const QString coreError = input.coreSelectionError();
     if (!coreError.isEmpty()) {
         result.error = coreError;
@@ -2094,10 +2150,10 @@ bool ElectromagneticEngine::calcElectromagnetic(const CalcInput &input, CalcResu
     }
 
     // 厚度由牌号决定；旧方案保存的独立片厚值不能覆盖该联动。
-    CalcInput normalizedInput = input;
+    CalcInput &normalizedInput = input;
     normalizedInput.steelThickness_mm = CalcInput::thicknessFromSteelGrade(input.steelGrade);
     if (normalizedInput.steelThickness_mm <= 0.0) {
-        result.error = QStringLiteral("硅钢片牌号格式无效：应以两位数字开头，例如 18SQGD065");
+        result.error = QStringLiteral("硅钢片牌号片厚无法识别，请选择已收录的牌号。");
         return false;
     }
 

@@ -995,7 +995,7 @@ std::optional<OptimizationSettings> EnterCalcPage::showLoopParamsDialog()
     steelLayout->addWidget(steelLabel, 1);
     layout->addLayout(steelLayout);
     auto *priceMode = new QComboBox(dlg);
-    priceMode->addItem(QStringLiteral("计算单内置基价（硅钢17元/kg）"), int(OptimizationSettings::BuiltInSteelPrice));
+    priceMode->addItem(QStringLiteral("默认价（已对应牌号按厂家取价）"), int(OptimizationSettings::BuiltInSteelPrice));
     priceMode->addItem(QStringLiteral("按牌号自定义硅钢价（其他材料定价独立设置）"), int(OptimizationSettings::CustomSteelPrices));
     int priceIndex = priceMode->findData(int(cur.steelPricing));
     if (priceIndex < 0) {
@@ -1211,7 +1211,7 @@ std::optional<OptimizationSettings> EnterCalcPage::showLoopParamsDialog()
             comboLabel->setText(comboLabel->text() + QStringLiteral("\n冻结候选牌号：") + s.steelGrades.join(QStringLiteral("、")));
         comboLabel->setText(comboLabel->text() + (s.steelPricing == OptimizationSettings::CustomSteelPrices
             ? QStringLiteral("\n本轮将冻结各牌号自定义硅钢价。")
-            : QStringLiteral("\n本轮硅钢仍统一17元/kg；已填自定义价仅保留，不参与本轮。")));
+            : QStringLiteral("\n本轮按牌号采用默认硅钢价。")));
         comboLabel->setToolTip(s.materialPrices.description());
         comboLabel->setText(comboLabel->text() + QLatin1Char('\n') + s.craftConstraints.description());
     };
@@ -1291,43 +1291,49 @@ std::optional<OptimizationSettings> EnterCalcPage::showLoopParamsDialog()
         list->setColumnWidth(0, 210);
         list->setColumnWidth(1, 240);
         list->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        const auto addEntry = [list, search, custom, base, gradeChoices, priceTexts](const QString &name, const QString &detail) {
+        const auto addEntry = [list, search, custom, base, gradeChoices, priceTexts](
+                                  const QString &name, const QString &detail, bool available = true) {
             const int row = list->rowCount();
             list->insertRow(row);
             auto *entry = new QTableWidgetItem(name);
             entry->setData(Qt::UserRole, name);
-            entry->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | (search ? Qt::ItemIsUserCheckable : Qt::NoItemFlags));
             const bool checked = search
                 ? std::any_of(gradeChoices->cbegin(), gradeChoices->cend(), [&name](const QString &choice) {
-                    return choice.trimmed().compare(name.trimmed(), Qt::CaseInsensitive) == 0;
-                }) : name.trimmed().compare(base.steelGrade.trimmed(), Qt::CaseInsensitive) == 0;
+                    return CalcInput::canonicalSteelGrade(choice) == CalcInput::canonicalSteelGrade(name);
+                }) : CalcInput::canonicalSteelGrade(name) == CalcInput::canonicalSteelGrade(base.steelGrade);
+            entry->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable
+                | (search && (available || checked) ? Qt::ItemIsUserCheckable : Qt::NoItemFlags));
             entry->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
             list->setItem(row, 0, entry);
             list->setItem(row, 1, new QTableWidgetItem(detail));
             auto *edit = new QLineEdit(list);
             edit->setPlaceholderText(QStringLiteral("未填，自定义模式必填"));
-            edit->setText(priceTexts->value(name.trimmed().toUpper()));
+            edit->setText(priceTexts->value(CalcInput::canonicalSteelGrade(name)));
             edit->setEnabled(custom && checked);
             list->setCellWidget(row, 2, edit);
         };
         QSet<QString> displayed;
-        for (const auto &curve : db.steelCurves()) {
-            QString canonical;
-            if (!steelGradeSearchError(db, curve.grade, &canonical).isEmpty()) continue;
-            if (displayed.contains(canonical.toUpper())) continue;
-            displayed.insert(canonical.toUpper());
+        for (const auto &grade : db.steelGradeChoices()) {
+            displayed.insert(grade);
+            const auto error = steelGradeSearchError(db, grade);
+            if (!error.isEmpty()) {
+                addEntry(grade, QStringLiteral("曲线资料待补或待核对"), false);
+                list->item(list->rowCount() - 1, 0)->setToolTip(error);
+                continue;
+            }
             double minT = 0.0, maxT = 0.0;
-            db.steelCurveRange(canonical, minT, maxT);
-            addEntry(canonical, QStringLiteral("%1 mm | %2～%3 T")
-                .arg(CalcInput::thicknessFromSteelGrade(canonical)).arg(minT).arg(maxT));
+            db.steelMagnetizationRange(grade, minT, maxT);
+            addEntry(grade, QStringLiteral("%1 mm | VA/kg：%2～%3 T")
+                .arg(CalcInput::thicknessFromSteelGrade(grade)).arg(minT).arg(maxT));
         }
         for (const auto &old : *gradeChoices) {
-            if (displayed.contains(old.trimmed().toUpper())) continue;
-            displayed.insert(old.trimmed().toUpper());
+            const auto canonical = CalcInput::canonicalSteelGrade(old);
+            if (displayed.contains(canonical)) continue;
+            displayed.insert(canonical);
             addEntry(old, QStringLiteral("失效选择，请取消勾选"));
             list->item(list->rowCount() - 1, 0)->setToolTip(steelGradeSearchError(db, old));
         }
-        if (!search && !displayed.contains(base.steelGrade.trimmed().toUpper()))
+        if (!search && !displayed.contains(CalcInput::canonicalSteelGrade(base.steelGrade)))
             addEntry(base.steelGrade, QStringLiteral("当前固定牌号，仍须通过计算入口校验"));
         connect(list, &QTableWidget::itemChanged, list, [list, custom](QTableWidgetItem *entry) {
             if (entry->column() != 0) return;
@@ -1345,7 +1351,7 @@ std::optional<OptimizationSettings> EnterCalcPage::showLoopParamsDialog()
                 const QString name = list->item(i, 0)->data(Qt::UserRole).toString();
                 if (search && list->item(i, 0)->checkState() == Qt::Checked) gradeChoices->append(name);
                 const auto *edit = qobject_cast<QLineEdit *>(list->cellWidget(i, 2));
-                if (edit) (*priceTexts)[name.trimmed().toUpper()] = edit->text();
+                if (edit) (*priceTexts)[CalcInput::canonicalSteelGrade(name)] = edit->text();
             }
             updateCombo();
         }
@@ -1365,7 +1371,7 @@ std::optional<OptimizationSettings> EnterCalcPage::showLoopParamsDialog()
             return;
         }
         if (gather().method == OptimizationSettings::MultiRound && !roundSpin->hasAcceptableInput()) {
-            QMessageBox::warning(dlg, QStringLiteral("搜索设置无效"), QStringLiteral("请完整输入1至5的最大细搜轮数。"));
+            QMessageBox::warning(dlg, QStringLiteral("搜索设置无效"), QStringLiteral("请完整输入1至%1的最大细搜轮数。").arg(OptimizationSettings::maximumFineRounds));
             return;
         }
         for (int i = 0; i < 10; ++i) {
@@ -1399,7 +1405,7 @@ std::optional<OptimizationSettings> EnterCalcPage::showLoopParamsDialog()
 OptimizationSettings EnterCalcPage::loadOptimizeSettings() const
 {
     OptimizationSettings s;   // 默认值即历史硬编码行为
-    QSettings settings("ZTF", "Designer");
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope, "ZTF", "Designer");
     s.combinationBudget = settings.value("optimize/combinationBudget", s.combinationBudget).toInt();
     s.enhancedCoverage = settings.value("optimize/enhancedCoverage", false).toBool();
     s.centerLimit = settings.value("optimize/centerLimit", s.centerLimit).toInt();
@@ -1449,7 +1455,7 @@ OptimizationSettings EnterCalcPage::loadOptimizeSettings() const
     s.materialPrices = MaterialPrices::fromTexts(settings.value("optimize/customMaterialPrices", false).toBool(),
                                                 s.materialPriceTexts);
     for (auto it = prices.cbegin(); it != prices.cend(); ++it) {
-        const QString key = it.key().trimmed().toUpper();
+        const QString key = CalcInput::canonicalSteelGrade(it.key());
         s.steelGradePriceTexts[key] = it.value().toString();
         bool ok = false;
         const double value = it.value().toString().trimmed().toDouble(&ok);
@@ -1460,7 +1466,7 @@ OptimizationSettings EnterCalcPage::loadOptimizeSettings() const
 
 void EnterCalcPage::saveOptimizeSettings(const OptimizationSettings &s) const
 {
-    QSettings settings("ZTF", "Designer");
+    QSettings settings(QSettings::defaultFormat(), QSettings::UserScope, "ZTF", "Designer");
     settings.setValue("optimize/combinationBudget", s.combinationBudget);
     settings.setValue("optimize/enhancedCoverage", s.enhancedCoverage);
     settings.setValue("optimize/centerLimit", s.centerLimit);
@@ -2194,9 +2200,9 @@ void EnterCalcPage::showOptimizationSummary()
             ? m_runningOptSettings.steelGrades : QStringList{m_runningOptInput.steelGrade};
         for (const auto &grade : grades)
             text += QStringLiteral("  %1：%2元/kg\n").arg(grade)
-                .arg(m_runningOptSettings.steelGradePrices.value(grade.trimmed().toUpper()), 0, 'g', 15);
+                .arg(m_runningOptSettings.steelGradePrices.value(CalcInput::canonicalSteelGrade(grade)), 0, 'g', 15);
     } else {
-        text += QStringLiteral("冻结价格：各牌号统一采用17元/kg计算单内置基价。\n");
+        text += QStringLiteral("默认硅钢价：已对应牌号按所选厂家取价。宝武首缺系数时采用民营价，原有牌号沿用原内置17元/kg。\n");
     }
     text += m_runningOptSettings.materialPrices.description() + QLatin1Char('\n');
     text += QStringLiteral("仅本轮价格口径下比较，不等于实际采购全成本最优。\n");
@@ -2615,6 +2621,7 @@ bool EnterCalcPage::editCalculationSheet(OptimizeCandidate original, const Trans
             return false;
         }
         CalcResult res;
+        sheet->captureManualTrims(in);
         if (!m_engine.calcElectromagnetic(in, res, true) || !res.valid) {
             sheet->showCalculationError(res.error);
             summary->setText(QStringLiteral("当前参数计算失败：") + res.error);

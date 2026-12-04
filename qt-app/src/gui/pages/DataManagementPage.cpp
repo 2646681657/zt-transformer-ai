@@ -15,6 +15,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QDateTime>
+#include <QJsonArray>
 
 DataManagementPage::DataManagementPage(QWidget *parent)
     : QWidget(parent)
@@ -144,10 +145,11 @@ void DataManagementPage::refreshStats()
         db.load();
     }
 
-    int gradeCount = db.steelCurves().size();
+    const auto grades = db.steelGradeChoices();
+    const int gradeCount = grades.size();
     int steelPoints = 0;
-    for (const auto &c : db.steelCurves()) {
-        steelPoints += c.points.size();
+    for (const auto &grade : grades) {
+        steelPoints += DesignDatabase::enterpriseSteelData(grade).value(QStringLiteral("losses")).toArray().size();
     }
 
     m_statsLabel->setText(

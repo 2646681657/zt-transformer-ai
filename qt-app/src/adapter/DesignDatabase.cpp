@@ -1,4 +1,5 @@
 #include "DesignDatabase.h"
+#include "CalcInput.h"
 
 #include <QFile>
 #include <QJsonArray>
@@ -7,6 +8,113 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+
+namespace {
+const QJsonObject &enterpriseSteelTable()
+{
+    static const auto table = [] {
+        QFile file(QStringLiteral(":/data/enterprise_steel_materials.json"));
+        return file.open(QIODevice::ReadOnly)
+            ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject{};
+    }();
+    return table;
+}
+
+bool enterpriseCurveRange(const QJsonArray &points, double &first, double &last)
+{
+    const auto &table = enterpriseSteelTable();
+    first = table.value(QStringLiteral("firstFluxT")).toDouble();
+    const double step = table.value(QStringLiteral("fluxStepT")).toDouble();
+    if (points.size() < 2 || step <= 0.0) return false;
+    last = first + step * (points.size() - 1);
+    return true;
+}
+
+bool interpolateEnterpriseCurve(const QJsonArray &points, double flux, double &value)
+{
+    double first = 0.0, last = 0.0;
+    if (!enterpriseCurveRange(points, first, last) || !std::isfinite(flux)
+        || flux < first || flux > last) return false;
+    const double step = enterpriseSteelTable().value(QStringLiteral("fluxStepT")).toDouble();
+    const double index = (flux - first) / step;
+    const auto lower = std::min(qsizetype(index), points.size() - 1);
+    const auto upper = std::min(lower + 1, points.size() - 1);
+    const double a = points.at(lower).toDouble();
+    const double b = points.at(upper).toDouble();
+    value = a + (b - a) * (index - lower);
+    return true;
+}
+}
+
+QJsonObject DesignDatabase::enterpriseSteelData(const QString &grade)
+{
+    return enterpriseSteelTable().value(QStringLiteral("grades")).toObject()
+        .value(CalcInput::canonicalSteelGrade(grade)).toObject();
+}
+
+QStringList DesignDatabase::enterpriseSteelGrades()
+{
+    auto grades = enterpriseSteelTable().value(QStringLiteral("grades")).toObject().keys();
+    std::sort(grades.begin(), grades.end(), [](const QString &a, const QString &b) {
+        const auto thicknessA = CalcInput::thicknessFromSteelGrade(a);
+        const auto thicknessB = CalcInput::thicknessFromSteelGrade(b);
+        return thicknessA == thicknessB ? a < b : thicknessA < thicknessB;
+    });
+    return grades;
+}
+
+QStringList DesignDatabase::steelGradeChoices() const
+{
+    return enterpriseSteelGrades();
+}
+
+bool DesignDatabase::baowuSteelAvailable(const QString &grade)
+{
+    return !enterpriseSteelData(grade).value(QStringLiteral("baowuShougang")).toObject()
+        .value(QStringLiteral("craftBands")).toArray().isEmpty();
+}
+
+bool DesignDatabase::enterpriseSteelLossPerKg(const QString &grade, double bT, double &wPerKg)
+{
+    return interpolateEnterpriseCurve(enterpriseSteelData(grade).value(QStringLiteral("losses")).toArray(), bT, wPerKg);
+}
+
+std::optional<DesignDatabase::EnterpriseSteelMaterial> DesignDatabase::enterpriseSteelMaterial(
+    const QString &grade, SteelSupplier supplier, double capacityKVA)
+{
+    if (!std::isfinite(capacityKVA) || capacityKVA <= 0.0) return std::nullopt;
+    const auto row = enterpriseSteelData(grade);
+    const auto supplierRow = row.value(supplier == SteelSupplier::BaowuShougang
+        ? QStringLiteral("baowuShougang") : QStringLiteral("private")).toObject();
+    if (supplierRow.isEmpty()) return std::nullopt;
+
+    EnterpriseSteelMaterial result{row.value(QStringLiteral("stackFactor")).toDouble(),
+        supplierRow.value(QStringLiteral("pricePerKg")).toDouble(), std::nullopt};
+    QJsonArray previous;
+    for (const auto &value : supplierRow.value(QStringLiteral("craftBands")).toArray()) {
+        const auto band = value.toArray();
+        const auto minimum = band.at(0);
+        const auto maximum = band.at(1);
+        if ((minimum.isNull() || capacityKVA >= minimum.toDouble())
+            && (maximum.isNull() || capacityKVA <= maximum.toDouble())) {
+            result.craftFactor = band.at(2).toDouble();
+            break;
+        }
+        if (!previous.isEmpty() && !previous.at(1).isNull() && !minimum.isNull()) {
+            const double lower = previous.at(1).toDouble();
+            const double upper = minimum.toDouble();
+            if (capacityKVA > lower && capacityKVA < upper) {
+                const double lowerFactor = previous.at(2).toDouble();
+                const double upperFactor = band.at(2).toDouble();
+                result.craftFactor = lowerFactor + (upperFactor - lowerFactor)
+                    * ((capacityKVA - lower) / (upper - lower));
+                break;
+            }
+        }
+        previous = band;
+    }
+    return result;
+}
 
 DesignDatabase &DesignDatabase::instance()
 {
@@ -43,6 +151,7 @@ bool DesignDatabase::load(const QString &resourcePath)
         const QJsonObject go = gv.toObject();
         SteelCurve curve;
         curve.grade = go.value(QStringLiteral("grade")).toString();
+        if (enterpriseSteelData(curve.grade).isEmpty()) continue;
         const QJsonArray pts = go.value(QStringLiteral("points")).toArray();
         for (const auto &pv : pts) {
             const QJsonObject po = pv.toObject();
@@ -110,9 +219,9 @@ bool DesignDatabase::load(const QString &resourcePath)
 
 const SteelCurve *DesignDatabase::findSteel(const QString &grade) const
 {
-    const QString g = grade.trimmed();
+    const QString g = CalcInput::canonicalSteelGrade(grade);
     for (const auto &curve : m_steelCurves) {
-        if (curve.grade.compare(g, Qt::CaseInsensitive) == 0) {
+        if (CalcInput::canonicalSteelGrade(curve.grade) == g) {
             return &curve;
         }
     }
@@ -121,7 +230,13 @@ const SteelCurve *DesignDatabase::findSteel(const QString &grade) const
 
 bool DesignDatabase::steelGradeExists(const QString &grade) const
 {
-    return findSteel(grade) != nullptr;
+    const auto row = enterpriseSteelData(grade);
+    if (!row.isEmpty()) {
+        const auto supplier = row.value(QStringLiteral("private")).toObject();
+        return !supplier.value(QStringLiteral("craftBands")).toArray().isEmpty()
+            && !row.value(QStringLiteral("magnetization")).toArray().isEmpty();
+    }
+    return false;
 }
 
 namespace {
@@ -229,6 +344,13 @@ bool DesignDatabase::steelCurveRange(const QString &grade, double &minT, double 
     return true;
 }
 
+bool DesignDatabase::steelMagnetizationRange(const QString &grade, double &minT, double &maxT) const
+{
+    const auto row = enterpriseSteelData(grade);
+    return row.isEmpty() ? steelCurveRange(grade, minT, maxT)
+        : enterpriseCurveRange(row.value(QStringLiteral("magnetization")).toArray(), minT, maxT);
+}
+
 QString DesignDatabase::steelCurveLookupError(const QString &grade, double bT) const
 {
     double minT = 0.0, maxT = 0.0;
@@ -279,6 +401,9 @@ bool DesignDatabase::steelLossPerKgInterp(const QString &grade, double bT, doubl
 bool DesignDatabase::steelMagnetizationPerKgInterp(const QString &grade, double bT,
                                                    double &vaPerKg) const
 {
+    const auto row = enterpriseSteelData(grade);
+    if (!row.isEmpty())
+        return interpolateEnterpriseCurve(row.value(QStringLiteral("magnetization")).toArray(), bT, vaPerKg);
     if (!steelCurveLookupError(grade, bT).isEmpty()) return false;
     const SteelCurve *curve = findSteel(grade);
     if (!curve || curve->points.isEmpty()) {
@@ -333,6 +458,57 @@ bool DesignDatabase::coreWidths(double ref, QVector<double> &widths) const
         return false;
     }
     widths = m_coreRows[i].widths;
+    return true;
+}
+
+const QJsonArray &DesignDatabase::ellipseCoreWidthTable()
+{
+    static const QJsonArray table = [] {
+        QFile file(QStringLiteral(":/data/ellipse_core_widths.json"));
+        return file.open(QIODevice::ReadOnly)
+            ? QJsonDocument::fromJson(file.readAll()).array() : QJsonArray{};
+    }();
+    return table;
+}
+
+bool DesignDatabase::ellipseCoreWidths(double diameter, QVector<double> &widths)
+{
+    static const auto rows = [] {
+        QVector<QPair<double, QVector<double>>> result;
+        for (const auto &value : ellipseCoreWidthTable()) {
+            const auto row = value.toArray();
+            if (row.size() != 16) return decltype(result){};
+            const double reference = row.at(0).toDouble();
+            if (reference <= 0 || (!result.isEmpty() && reference <= result.last().first))
+                return decltype(result){};
+            QVector<double> widths;
+            widths.reserve(row.size() - 1);
+            for (qsizetype i = 1; i < row.size(); ++i) {
+                if (!row.at(i).isDouble()) return decltype(result){};
+                widths.append(row.at(i).toDouble());
+            }
+            result.append({reference, widths});
+        }
+        return result;
+    }();
+    if (rows.isEmpty() || !std::isfinite(diameter)
+        || diameter < rows.first().first || diameter > rows.last().first) {
+        return false;
+    }
+    const auto above = std::upper_bound(rows.begin(), rows.end(), diameter,
+        [](double value, const auto &row) { return value < row.first; });
+    const auto &below = *(above - 1);
+    widths = below.second;
+    if (diameter == below.first || above == rows.end()) return true;
+
+    const double ratio = (diameter - below.first) / (above->first - below.first);
+    for (qsizetype stage = 0; stage < widths.size(); ++stage) {
+        const double lower = below.second.at(stage);
+        const double upper = above->second.at(stage);
+        // A zero entry indicates an inactive lamination rather than a narrow sheet.
+        widths[stage] = (lower == 0.0 || upper == 0.0)
+            ? 0.0 : std::round(lower + (upper - lower) * ratio);
+    }
     return true;
 }
 
@@ -583,6 +759,7 @@ bool DesignDatabase::loadFromExternal(const QString &filePath)
         const QJsonObject go = gv.toObject();
         SteelCurve curve;
         curve.grade = go.value("grade").toString();
+        if (enterpriseSteelData(curve.grade).isEmpty()) continue;
         const QJsonArray pts = go.value("points").toArray();
         for (const auto &pv : pts) {
             const QJsonObject po = pv.toObject();

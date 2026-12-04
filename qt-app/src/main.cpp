@@ -4,6 +4,7 @@
 #include <QPalette>
 #include <QProcessEnvironment>
 #include "gui/MainWindow.h"
+#include "gui/ParameterWheelFilter.h"
 #include "engine/ElectromagneticEngine.h"
 
 // 应用程序入口：初始化Qt、加载全局样式表、启动主窗口
@@ -11,6 +12,8 @@
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+    ParameterWheelFilter wheelFilter;
+    app.installEventFilter(&wheelFilter);
     // 固定浅色基础调色板，避免未被样式表覆盖的控件继承系统深色主题。
     app.setStyle(QStringLiteral("Fusion"));
     QPalette palette;

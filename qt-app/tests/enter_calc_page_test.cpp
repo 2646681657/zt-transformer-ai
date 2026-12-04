@@ -37,11 +37,14 @@
 #include <QLineEdit>
 #include <QKeyEvent>
 #include <QAbstractSpinBox>
+#include <QDoubleSpinBox>
+#include <QSpinBox>
 #include "SchemeStore.h"
 #include "StartupSchemeLibrary.h"
 #include <QListWidget>
 #include <QCheckBox>
 #include <QDialogButtonBox>
+#include <algorithm>
 
 int main(int argc, char *argv[])
 {
@@ -250,6 +253,82 @@ int main(int argc, char *argv[])
                         return;
                     }
                 }
+                auto *wall = dlg->findChild<QDoubleSpinBox *>("dimensionTrim_C14");
+                auto *bottom = dlg->findChild<QDoubleSpinBox *>("dimensionTrim_C15");
+                auto *phase = dlg->findChild<QDoubleSpinBox *>("dimensionTrim_B48");
+                auto *pitch = dlg->findChild<QSpinBox *>("sheetWavePitch");
+                if (!wall || !bottom || !phase || !pitch) {
+                    correctDialog = false;
+                    dlg->reject();
+                    return;
+                }
+                const double initialWall = grid->item(13, 2)->text().toDouble();
+                wall->stepUp();
+                bottom->stepDown();
+                phase->stepUp();
+                const int newPitch = pitch->value() + 1;
+                pitch->stepUp();
+                QEventLoop recalcWait;
+                QTimer::singleShot(250, &recalcWait, &QEventLoop::quit);
+                recalcWait.exec();
+                if (grid->item(13, 2)->text().toDouble() != initialWall + 1
+                    || pitch->value() != newPitch) {
+                    correctDialog = false;
+                    dlg->reject();
+                    return;
+                }
+                auto *windingButton = dlg->findChild<QPushButton *>("windingTrimButton");
+                const int originalTap = grid->item(7, 21)->text().toInt();
+                const int originalLayer = grid->item(29, 25)->text().toInt();
+                bool applied = false;
+                if (windingButton) {
+                    QTimer::singleShot(0, dlg, [&] {
+                        auto *editor = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                        if (!editor || editor == dlg) return;
+                        auto *tap = editor->findChild<QSpinBox *>("windingTrim_V8");
+                        auto *duct = editor->findChild<QSpinBox *>("windingTrim_Z30");
+                        auto *buttons = editor->findChild<QDialogButtonBox *>();
+                        if (!tap || !duct || !buttons) { editor->reject(); return; }
+                        tap->stepUp();
+                        duct->stepUp();
+                        buttons->button(QDialogButtonBox::Apply)->click();
+                        applied = true;
+                    });
+                    windingButton->click();
+                }
+                QTimer::singleShot(250, &recalcWait, &QEventLoop::quit);
+                recalcWait.exec();
+                if (!applied || grid->item(7, 21)->text().toInt() != originalTap + 1
+                    || grid->item(29, 25)->text().toInt() != originalLayer + 1) {
+                    correctDialog = false;
+                    dlg->reject();
+                    return;
+                }
+                auto *kx = dlg->findChild<QDoubleSpinBox *>("sheetKxOverride");
+                auto *rim = dlg->findChild<QDoubleSpinBox *>("sheetActual_C13");
+                auto *insulation = dlg->findChild<QDoubleSpinBox *>("sheetHvLayerInsulation");
+                if (!kx || !rim || !insulation || grid->cellWidget(31, 16)
+                    || grid->cellWidget(31, 18) != kx || kx->value() != 0) {
+                    correctDialog = false;
+                    dlg->reject();
+                    return;
+                }
+                const double previousRim = grid->item(21, 16)->text().toDouble();
+                const QString originalKx = grid->item(31, 16)->text();
+                const double nextKx = originalKx.toDouble() + 0.02;
+                const double nextInsulation = insulation->value() + 0.0001;
+                kx->setValue(nextKx);
+                rim->stepUp();
+                insulation->stepUp();
+                QTimer::singleShot(250, &recalcWait, &QEventLoop::quit);
+                recalcWait.exec();
+                if (grid->item(21, 16)->text().toDouble() != previousRim + 1
+                    || grid->item(31, 16)->text() != originalKx
+                    || std::abs(grid->item(34, 23)->text().toDouble() - nextInsulation) > 1e-9) {
+                    correctDialog = false;
+                    dlg->reject();
+                    return;
+                }
                 QTimer::singleShot(0, dlg, [&] {
                     auto *file = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
                     if (file) {
@@ -260,7 +339,14 @@ int main(int argc, char *argv[])
                 save->click();
                 bool ok = false;
                 const auto inputs = SchemeStore::loadSchemes(savedPath, &ok);
-                saved = ok && inputs.size() == 1 && inputs.first().lvConnectionBarThicknessText == QStringLiteral("8");
+                saved = ok && inputs.size() == 1 && inputs.first().lvConnectionBarThicknessText == QStringLiteral("8")
+                    && inputs.first().tankWallTrim_mm == 1 && inputs.first().tankBottomTrim_mm == -1
+                    && inputs.first().phaseClearanceTrim_mm == 1 && inputs.first().wavePitch_mm == newPitch
+                    && inputs.first().windingTrims.maxTap == 1 && inputs.first().windingTrims.hvDuctLayers[0] == 1
+                    && inputs.first().tankRimOverride_mm == previousRim + 1
+                    && inputs.first().impedanceKxOverride
+                    && std::abs(*inputs.first().impedanceKxOverride - nextKx) < 1e-9
+                    && std::abs(inputs.first().hvLayerInsul_mm - nextInsulation) < 1e-9;
                 confirm->click();
             };
             QTimer::singleShot(0, &window, [&] {
@@ -287,6 +373,8 @@ int main(int argc, char *argv[])
         if (!saved || !confirmed || !calcPage->isVisible() || !tabs || tabs->currentIndex() != 2
             || result.capacity_kVA != 400 || result.yokeSteps_mm[19] != 27
             || result.lvConnectionBarThicknessText != QStringLiteral("8")
+            || result.tankWallTrim_mm != 1 || result.tankBottomTrim_mm != -1
+            || result.phaseClearanceTrim_mm != 1
             || !calcPage->findChild<SchemeCalculationSheet *>("outputCalculationSheet")) return 166;
         QFile::remove(StartupSchemeLibrary::path());
         return 0;
@@ -356,7 +444,9 @@ int main(int argc, char *argv[])
         qInfo()<<"PASS: three presets, select/load, save/activate, reopen, exact snapshots and manual criteria";
         return 0;
     }
-    if (app.arguments().contains(QStringLiteral("--worksheet-output"))) {
+    if (app.arguments().contains(QStringLiteral("--worksheet-output"))
+            || app.arguments().contains(QStringLiteral("--optimization-handoff"))) {
+        const bool optimizationHandoff = app.arguments().contains(QStringLiteral("--optimization-handoff"));
         QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
         const QString outputDir=qEnvironmentVariable("ZTBLD_TEST_OUTPUT_DIR",settingsDir.path());
         QDir().mkpath(outputDir);
@@ -375,22 +465,70 @@ int main(int argc, char *argv[])
         bool loaded=false;
         const auto inputs=SchemeStore::loadSchemes(QStringLiteral(ZTBLD_TEST_SOURCE_DIR "/tests/fixtures/default-review-scheme.json"), &loaded);
         if (!loaded || inputs.isEmpty()) return 111;
+        if (optimizationHandoff) {
+            QSettings search(QSettings::defaultFormat(),QSettings::UserScope,"ZTF","Designer");
+            if(!search.fileName().startsWith(settingsDir.path())) {
+                qCritical()<<"Search test settings escaped temporary directory"<<search.fileName();return 191;
+            }
+            search.beginGroup("optimize");search.remove("");search.endGroup();
+            search.setValue("optimize/diaRange", 1);
+            search.setValue("optimize/straightRange", 0);
+            search.setValue("optimize/lvTurnsRange", 0);
+            search.setValue("optimize/hvTplRange", 0);
+            search.sync();
+            if(search.status()!=QSettings::NoError)return 192;
+        }
         EnterCalcPage page;
-        page.setParams(inputs.first().performanceCriteria);
         CalcInput legacyBlank=inputs.first();
+        if(optimizationHandoff) {
+            QFile presets(QStringLiteral(":/templates/startup_schemes.json"));
+            if(!presets.open(QIODevice::ReadOnly))return 193;
+            legacyBlank=SchemeStore::fromJson(QJsonDocument::fromJson(presets.readAll()).array().first()
+                .toObject()["input"].toObject());
+        }
+        page.setParams(legacyBlank.performanceCriteria);
         legacyBlank.lvConnectionBarThicknessText.clear();
         legacyBlank.lvConnectionBarWidthText.clear();
         page.setCalcInput(legacyBlank);
         page.resize(1600,1000); page.show(); app.processEvents();
-        if (!QMetaObject::invokeMethod(&page,"onRunEmCalc",Qt::DirectConnection)) return 112;
+        OptimizationRunSummary optimizationSummary;
+        OptimizeCandidate optimizationBest;
+        if (optimizationHandoff) {
+            auto *optimizer=page.findChild<GridOptimizer *>();
+            if (!optimizer) return 180;
+            bool finished=false;
+            QObject::connect(optimizer,&IOptimizer::finished,&page,
+                [&](bool stopped,const OptimizeCandidate &best,const OptimizationRunSummary &summary) {
+                    finished=!stopped; optimizationSummary=summary;optimizationBest=best;
+                });
+            if (!QMetaObject::invokeMethod(&page,"onOptimizeStart",Qt::DirectConnection)) return 181;
+            QElapsedTimer timer;timer.start();
+            while(!finished && timer.elapsed()<10000){app.processEvents();QThread::msleep(5);}
+            if (!finished || optimizationSummary.accepted<1 || optimizationSummary.evaluated<2) {
+                qCritical()<<"Optimization handoff did not generate real candidates"
+                           <<optimizationSummary.error<<optimizationSummary.rejectionReasons;
+                return 182;
+            }
+            ElectromagneticEngine candidateEngine;
+            CalcResult checked;
+            if(!candidateEngine.calcElectromagnetic(optimizationBest.input,checked,true)
+                    || checked.cost.materialCost!=optimizationBest.result.cost.materialCost
+                    || optimizationBest.scheme.costCuFeOil!=checked.cost.materialCost
+                    || checked.core.noLoadLoss_W!=optimizationBest.result.core.noLoadLoss_W
+                    || checked.winding.loadLoss_W!=optimizationBest.result.winding.loadLoss_W
+                    || checked.impedance.impedance_pct!=optimizationBest.result.impedance.impedance_pct)return 194;
+        } else if (!QMetaObject::invokeMethod(&page,"onRunEmCalc",Qt::DirectConnection)) return 112;
         auto *schemes=page.findChild<SchemeTableWidget *>();
-        if (!schemes || schemes->rowCount()!=1) return 113;
+        if (!schemes || schemes->rowCount()<1 || (!optimizationHandoff && schemes->rowCount()!=1)) return 113;
         for (auto *button:page.findChildren<QToolButton *>())
             if (button->text()==QStringLiteral("方案确认") || button->text()==QStringLiteral("保存方案库")) return 114;
         bool emitted=false, saved=false, opened=false;
         CalcInput confirmed;
+        CalcResult confirmedResult;
         QObject::connect(&page,&EnterCalcPage::schemeConfirmed,&page,
-            [&](const TransformerParams &,const CalcInput &input,const CalcResult &){emitted=true;confirmed=input;});
+            [&](const TransformerParams &,const CalcInput &input,const CalcResult &result){
+                emitted=true;confirmed=input;confirmedResult=result;
+            });
         const QString library=settingsDir.filePath(QStringLiteral("edited.json"));
         QTimer::singleShot(0,&page,[&] {
             auto *dlg=qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -406,16 +544,24 @@ int main(int argc, char *argv[])
                 || !(grid->item(11,35)->flags() & Qt::ItemIsEditable)){dlg->reject();return;}
             grid->item(11,32)->setText(QStringLiteral("8"));
             grid->item(11,35)->setText(QStringLiteral("60"));
-            grid->item(11,7)->setText(QStringLiteral("175"));
+            grid->item(9,7)->setText(QStringLiteral("175"));
+            if (optimizationHandoff) {
+                auto *stack=sheet->findChild<QLineEdit *>(QStringLiteral("coreLamination_1_1"));
+                if(!stack){dlg->reject();return;}
+                stack->setText(QStringLiteral("31"));
+            }
             QTimer::singleShot(0,dlg,[&] {
                 auto *file=qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
                 if(file){file->selectFile(library);QMetaObject::invokeMethod(file,"accept",Qt::DirectConnection);}
             });
             save->click();
             bool ok=false;const auto savedInputs=SchemeStore::loadSchemes(library,&ok);
-            saved=ok && savedInputs.size()==1 && savedInputs.first().coreDiameter_mm==175.0
-                && savedInputs.first().lvConnectionBarThicknessText==QStringLiteral("8")
-                && savedInputs.first().lvConnectionBarWidthText==QStringLiteral("60");
+            saved=ok && std::any_of(savedInputs.begin(),savedInputs.end(),[&](const CalcInput &input) {
+                return input.coreDiameter_mm==175.0
+                    && input.lvConnectionBarThicknessText==QStringLiteral("8")
+                    && input.lvConnectionBarWidthText==QStringLiteral("60")
+                    && (!optimizationHandoff || input.coreHalfStackOverrides_mm[0]==31);
+            });
             confirm->click();
         });
         QMetaObject::invokeMethod(&page,"onSchemeSelected",Qt::DirectConnection,Q_ARG(int,0));
@@ -439,18 +585,32 @@ int main(int argc, char *argv[])
             if(labelGrid->rowSpan(range.first,0)!=range.second || labelGrid->columnSpan(range.first,0)!=1)return 129;
         if(labelGrid->rowSpan(41,1)!=3||labelGrid->rowSpan(32,2)!=3
            ||labelGrid->rowSpan(32,3)!=3||labelGrid->rowSpan(48,3)!=2)return 132;
-        if(labelGrid->rowSpan(6,4)!=5||labelGrid->rowSpan(11,4)!=5||labelGrid->columnSpan(25,0)!=4)return 130;
+        if(labelGrid->rowSpan(4,4)!=5||labelGrid->rowSpan(9,4)!=5||labelGrid->columnSpan(25,0)!=4)return 130;
         for(int r=8;r<25;++r)if(labelGrid->columnSpan(r,0)!=2)return 131;
         auto *supplement=sheet->findChild<QPushButton *>(QStringLiteral("supplementParametersButton"));
         if(!supplement||!supplement->isHidden())return 117;
         QTableWidget *grid=nullptr;
         for(auto *table:sheet->findChildren<QTableWidget *>())if(table->columnCount()==38)grid=table;
         if(!grid||grid->rowCount()!=54||grid->rowSpan(20,4)!=7||grid->columnSpan(20,4)!=15
-           ||grid->editTriggers()!=QAbstractItemView::NoEditTriggers||grid->item(11,7)->text().toDouble()!=175.0)return 118;
+           ||grid->editTriggers()!=QAbstractItemView::NoEditTriggers||grid->item(9,7)->text().toDouble()!=175.0)return 118;
         for(int r=0;r<54;++r)for(int c=0;c<38;++c)if(auto *w=grid->cellWidget(r,c))
             if(qobject_cast<QComboBox *>(w)||qobject_cast<QLineEdit *>(w))return 119;
         ElectromagneticEngine exportEngine;CalcResult exportResult;
         if(!exportEngine.calcElectromagnetic(confirmed,exportResult,true))return 133;
+        if(optimizationHandoff && (confirmed.coreHalfStackOverrides_mm[0]!=31
+                || confirmedResult.cost.materialCost!=exportResult.cost.materialCost
+                || confirmedResult.core.coreWeight_kg!=exportResult.core.coreWeight_kg
+                || confirmedResult.core.noLoadLoss_W!=exportResult.core.noLoadLoss_W
+                || confirmedResult.impedance.impedance_pct!=exportResult.impedance.impedance_pct))return 183;
+        if(optimizationHandoff) {
+            const auto value=[&](int row,int column) {
+                const int displayed=row>=6 && row<=15 && column>=4 && column<=18 ? row-2 : row;
+                return grid->item(displayed,column)->text().toDouble();
+            };
+            if(value(8,2)!=exportResult.core.coreWeight_kg || value(9,12)!=exportResult.core.noLoadLoss_W
+                    || value(9,11)!=exportResult.winding.loadLoss_W
+                    || value(9,17)!=exportResult.impedance.impedance_pct)return 195;
+        }
         QString exportError;
         if(!sheet->exportExcel(QDir(outputDir).filePath(QStringLiteral("linked-export-test.xlsx")),
             confirmed,confirmed.performanceCriteria,exportResult,exportError)){QFile failure(QDir(outputDir).filePath(QStringLiteral("excel-export-error.txt")));if(failure.open(QIODevice::WriteOnly))failure.write(exportError.toUtf8());return 134;}
@@ -461,6 +621,69 @@ int main(int argc, char *argv[])
         sheet->printTo(&printer);
         if(QFileInfo(printer.outputFileName()).size()<10000)return 120;
         page.grab().save(QDir(outputDir).filePath(QStringLiteral("output-page.png")));
+        if(optimizationHandoff) {
+            bool loadedLibrary=false;
+            const auto savedInputs=SchemeStore::loadSchemes(library,&loadedLibrary);
+            int savedIndex=-1;
+            for(int i=0;i<savedInputs.size();++i)
+                if(savedInputs[i].coreDiameter_mm==175 && savedInputs[i].coreHalfStackOverrides_mm[0]==31
+                        && savedInputs[i].lvConnectionBarWidthText==QStringLiteral("60"))savedIndex=i;
+            if(!loadedLibrary || savedIndex<0)return 184;
+            EnterCalcPage restoredPage;
+            restoredPage.setParams(confirmed.performanceCriteria);
+            restoredPage.show();
+            QTimer::singleShot(0,&restoredPage,[&] {
+                auto *file=qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                if(file){file->selectFile(library);QMetaObject::invokeMethod(file,"accept",Qt::DirectConnection);}
+            });
+            if(!QMetaObject::invokeMethod(&restoredPage,"onLoadSchemes",Qt::DirectConnection))return 185;
+            auto *restoredSchemes=restoredPage.findChild<SchemeTableWidget *>();
+            if(!restoredSchemes || restoredSchemes->rowCount()!=savedInputs.size())return 186;
+            int restoredRow=-1;
+            for(int row=0;row<restoredSchemes->rowCount();++row)
+                if(restoredSchemes->item(row,1)->text().toInt()==savedIndex+1)restoredRow=row;
+            if(restoredRow<0)return 187;
+            bool restoredConfirmed=false;
+            CalcResult restoredResult;
+            CalcInput restoredInput;
+            QObject::connect(&restoredPage,&EnterCalcPage::schemeConfirmed,&restoredPage,
+                [&](const TransformerParams &,const CalcInput &input,const CalcResult &result) {
+                    restoredConfirmed=true;restoredInput=input;restoredResult=result;
+                });
+            QTimer::singleShot(0,&restoredPage,[] {
+                auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                auto *confirm=dialog?dialog->findChild<QPushButton *>("confirmSchemeButton"):nullptr;
+                if(confirm)confirm->click();
+            });
+            if(!QMetaObject::invokeMethod(&restoredPage,"onSchemeSelected",Qt::DirectConnection,
+                    Q_ARG(int,restoredRow)) || !restoredConfirmed)return 188;
+            if(restoredInput.coreHalfStackOverrides_mm!=confirmed.coreHalfStackOverrides_mm
+                    || restoredInput.coreDiameter_mm!=confirmed.coreDiameter_mm
+                    || restoredInput.lvConnectionBarWidthText!=confirmed.lvConnectionBarWidthText
+                    || restoredResult.cost.materialCost!=confirmedResult.cost.materialCost
+                    || restoredResult.core.coreWeight_kg!=confirmedResult.core.coreWeight_kg
+                    || restoredResult.core.noLoadLoss_W!=confirmedResult.core.noLoadLoss_W
+                    || restoredResult.winding.loadLoss_W!=confirmedResult.winding.loadLoss_W
+                    || restoredResult.impedance.impedance_pct!=confirmedResult.impedance.impedance_pct)return 189;
+            QJsonObject expected{
+                {"计算单!F14",exportResult.core.coreArea_cm2},{"计算单!C9",exportResult.core.coreWeight_kg},
+                {"计算单!M10",exportResult.core.noLoadLoss_W},{"计算单!O10",exportResult.core.noLoadCurrent_pct},
+                {"计算单!L10",exportResult.winding.loadLoss_W},{"计算单!R10",exportResult.impedance.impedance_pct},
+                {"计算单!C19",exportResult.mass.tankWeight_kg},{"计算单!C24",exportResult.mass.oilWeight_kg},
+                {"报价!H14",exportResult.cost.materialCost},{"报价!H5",exportResult.cost.steelCost},
+                {"报价!H6",exportResult.cost.hvWireCost},{"报价!H7",exportResult.cost.lvWireCost},
+                {"报价!H8",exportResult.cost.oilCost},{"报价!H9",exportResult.cost.tankCost}
+            };
+            QFile audit(QDir(outputDir).filePath(QStringLiteral("engine-expected.json")));
+            if(!audit.open(QIODevice::WriteOnly))return 190;
+            audit.write(QJsonDocument(QJsonArray{QJsonObject{
+                {"file",QStringLiteral("linked-export-test.xlsx")},{"expected",expected}
+            }}).toJson());
+            qInfo()<<"Optimization candidates"<<optimizationSummary.accepted
+                   <<"evaluated"<<optimizationSummary.evaluated
+                   <<"confirmed cost"<<confirmedResult.cost.materialCost
+                   <<"library reload and print handoff passed";
+        }
         qInfo()<<"PASS: popup edited save, immediate confirmation/navigation, original 54x38 merged worksheet, clean readonly output and PDF";
         return 0;
     }
@@ -493,7 +716,7 @@ int main(int argc, char *argv[])
         if (std::abs(sheet.inputTable()->getParams().noLoadCurrentStd_pct-0.36)>1e-9) {
             qCritical() << "Startup popup must switch directly to 0.36 without AN3 entry"; return 95;
         }
-        if (!grid->item(8,14) || std::abs(grid->item(8,14)->text().toDouble()-0.36)>1e-9) return 100;
+        if (!grid->item(6,14) || std::abs(grid->item(6,14)->text().toDouble()-0.36)>1e-9) return 100;
         CalcInput custom=initial; sheet.inputTable()->saveToInput(custom);
         const auto reopened=SchemeStore::fromJson(SchemeStore::toJson(custom));
         if (!reopened.hasPerformanceCriteria || !reopened.performanceCriteria.hasNonstandardAn3
@@ -553,11 +776,11 @@ int main(int argc, char *argv[])
             QTableWidget *grid=nullptr;
             if(sheet)for(auto *candidate:sheet->findChildren<QTableWidget *>())if(candidate->columnCount()==38)grid=candidate;
             if(!grid||!summary){dialog->reject();return;}
-            grid->item(8,11)->setText(QStringLiteral("100"));
+            grid->item(6,11)->setText(QStringLiteral("100"));
             QTimer::singleShot(400,dialog,[&,dialog,grid,summary]() {
                 sawExceeded=summary->text().contains(QStringLiteral("负载损耗"))
                     && summary->text().contains(QStringLiteral("超出限值"));
-                grid->item(8,11)->setText(QStringLiteral("0"));
+                grid->item(6,11)->setText(QStringLiteral("0"));
                 QTimer::singleShot(400,dialog,[&,dialog,summary]() {
                     sawSkipped=summary->text().contains(QStringLiteral("未校核"))
                         && summary->text().contains(QStringLiteral("负载损耗"));
@@ -600,7 +823,7 @@ int main(int argc, char *argv[])
             interactionOk=false;dialog->reject();
         };
         if(!openSheet(0,[&](QDialog *dialog,SchemeCalculationSheet *sheet,QTableWidget *grid) {
-            grid->item(11,7)->setText(QStringLiteral("175"));
+            grid->item(9,7)->setText(QStringLiteral("175"));
             auto *button=sheet->findChild<QPushButton *>(QStringLiteral("supplementParametersButton"));
             if(!button){interactionOk=false;dialog->reject();return;}
             QTimer::singleShot(0,dialog,[&]() {
@@ -619,7 +842,7 @@ int main(int argc, char *argv[])
         auto verifyFirst=[&](QDialog *dialog,SchemeCalculationSheet *sheet,QTableWidget *grid) {
             const int row=seamRow(sheet->inputTable());
             auto *summary=dialog->findChild<QLabel *>(QStringLiteral("schemeCalculationSummary"));
-            if(grid->item(11,7)->text().toDouble()!=175.0||row<0
+            if(grid->item(9,7)->text().toDouble()!=175.0||row<0
                 ||sheet->inputTable()->item(row,2)->text().toInt()!=7
                 ||sheet->inputTable()->getParams().oilTopTempRise_K!=1.0
                 ||!summary||!summary->text().contains(QStringLiteral("油顶层温升K")))interactionOk=false;
@@ -627,7 +850,7 @@ int main(int argc, char *argv[])
         };
         if(!openSheet(0,verifyFirst)){qCritical()<<"Confirmed first candidate did not persist";return 35;}
         if(!openSheet(0,[&](QDialog *dialog,SchemeCalculationSheet *sheet,QTableWidget *grid) {
-            grid->item(11,7)->setText(QStringLiteral("180"));
+            grid->item(9,7)->setText(QStringLiteral("180"));
             const int row=seamRow(sheet->inputTable());
             if(row<0){interactionOk=false;dialog->reject();return;}
             sheet->inputTable()->item(row,2)->setText(QStringLiteral("8"));
@@ -638,11 +861,11 @@ int main(int argc, char *argv[])
             clickDialogButton(dialog,QStringLiteral("取消"));
         })||!openSheet(0,verifyFirst)){qCritical()<<"Cancel failed to discard candidate edits";return 36;}
         if(!openSheet(0,[&](QDialog *dialog,SchemeCalculationSheet *,QTableWidget *grid) {
-            grid->item(11,7)->setText(QStringLiteral("185"));dialog->close();
+            grid->item(9,7)->setText(QStringLiteral("185"));dialog->close();
         })||!openSheet(0,verifyFirst)){qCritical()<<"Closing failed to discard candidate edits";return 37;}
         if(!openSheet(1,[&](QDialog *dialog,SchemeCalculationSheet *sheet,QTableWidget *grid) {
             const int row=seamRow(sheet->inputTable());
-            if(grid->item(11,7)->text().toDouble()!=170.0||row<0
+            if(grid->item(9,7)->text().toDouble()!=170.0||row<0
                 ||sheet->inputTable()->item(row,2)->text().toInt()!=5
                 ||sheet->inputTable()->getParams().oilTopTempRise_K!=60.0)interactionOk=false;
             dialog->reject();
@@ -674,7 +897,7 @@ int main(int argc, char *argv[])
     }
     // Real popup workflow in the isolated supported-segment build.
     {
-        QSettings isolated("ZTF","Designer");
+        QSettings isolated(QSettings::defaultFormat(),QSettings::UserScope,"ZTF","Designer");
         isolated.setValue("optimize/searchDiameter",false);
         isolated.setValue("optimize/searchStraight",false);
         isolated.setValue("optimize/searchLvTurns",false);

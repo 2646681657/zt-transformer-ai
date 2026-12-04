@@ -20,6 +20,7 @@ struct CalcResult;
 class ParamTableWidget : public QTableWidget {
     Q_OBJECT
 public:
+    static constexpr int displayedCoreStages = 18;
     explicit ParamTableWidget(QWidget *parent = nullptr);
     // 根据结构配置动态加载参数（不同铁芯/绕组显示不同行），
     // 设计变量节初值取自 input（默认即 SB20-M-630-10）；
@@ -65,6 +66,7 @@ private:
     QString connectionCalculationError() const;
     QString selectedSteelGrade() const;
     void updateSteelThickness();
+    void updateEnterpriseSteelDefaults();
     void updateWireInsulation();
     void updateWireForm();
     void updateLvTurnsRecommendation();
@@ -105,6 +107,7 @@ private:
     QSpinBox *m_tapMinusSpin = nullptr;
     QDoubleSpinBox *m_tapStepSpin = nullptr;
     QComboBox *m_steelGradeCombo = nullptr;
+    QComboBox *m_steelSupplierCombo = nullptr;
     int m_steelCurveRangeRow = -1;
     QComboBox *m_hvMaterialCombo = nullptr;
     QComboBox *m_lvMaterialCombo = nullptr;

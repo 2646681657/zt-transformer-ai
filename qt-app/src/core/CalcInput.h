@@ -6,26 +6,40 @@
 #include <QString>
 #include <QRegularExpression>
 #include <QVector>
+#include <array>
 #include <cmath>
+#include <optional>
 #include "PerformanceCriteria.h"
 #include "MaterialPrices.h"
 #include "CraftConstraints.h"
 #include "StructureConfig.h"
+
+struct WindingTrims {
+    int maxTap = 0;
+    int minTap = 0;
+    std::array<int, 5> hvDuctLayers{};
+    std::array<int, 5> lvDuctTurns{};
+};
 
 struct CalcInput {
     CraftConstraints craftConstraints; // Frozen user manufacturing evidence, persisted for recalculation.
     // 持久化/校核元数据，不参与电磁实际值公式。
     bool hasPerformanceCriteria = false;
     TransformerParams performanceCriteria;
-    // 线圈型式!J17：牌号前两位代表硅钢片厚度的百分之一毫米。
+    static QString canonicalSteelGrade(const QString &grade)
+    {
+        const auto value = grade.trimmed().toUpper();
+        return value == QStringLiteral("18SQGD065") ? QStringLiteral("B18R065") : value;
+    }
+
+    // 牌号的首组两位数字表示硅钢片厚度的百分之一毫米。
     static double thicknessFromSteelGrade(const QString &grade)
     {
-        static const QRegularExpression pattern(QStringLiteral("^[0-9]{2}[A-Za-z0-9]+$"));
-        const QString value = grade.trimmed();
-        if (!pattern.match(value).hasMatch()) {
-            return 0.0;
-        }
-        return value.left(2).toInt() / 100.0;
+        const auto value = grade.trimmed().toUpper();
+        const int offset = value == QStringLiteral("B18R065") || value == QStringLiteral("B20R070") ? 1 : 0;
+        static const QRegularExpression pattern(QStringLiteral("^[0-9]{2}[A-Z0-9]+$"));
+        const auto code = value.mid(offset);
+        return pattern.match(code).hasMatch() ? code.left(2).toInt() / 100.0 : 0.0;
     }
 
     // ---- 额定值 ----
@@ -61,8 +75,9 @@ struct CalcInput {
     double ellipseAngle_deg = 18.0;   // M12 椭圆角
     double stackFactor = 0.95;        // L16 叠片系数
     double steelThickness_mm = 0.18;  // 硅钢片厚（由牌号前缀决定）
-    QString steelGrade = QStringLiteral("18SQGD065");  // 硅钢牌号
-    bool useCustomSteelPrice = false; // 默认保留计算单17元/kg，仅影响成本
+    QString steelGrade = QStringLiteral("B18R065");  // 硅钢牌号
+    bool useBaowuSteel = false;       // 宝武首，其他情况使用民营或原有材料口径
+    bool useCustomSteelPrice = false; // 选中时覆盖牌号的默认单价，仅影响成本
     double steelPricePerKg = 17.0;
     QString steelPriceGrade; // 候选的价格绑定牌号，不能用于后来换成的其他牌号
     MaterialPrices materialPrices; // 铜、铝、油、油箱基价；与硅钢定价独立
@@ -71,7 +86,7 @@ struct CalcInput {
         if (!std::isfinite(steelPricePerKg) || steelPricePerKg <= 0.0 || steelPricePerKg > 99999.0)
             return QStringLiteral("自定义硅钢价须为大于0、不超过99999元/kg的有效数值，不允许缺价回退为17元/kg。");
         if (steelPriceGrade.trimmed().isEmpty()
-                || steelPriceGrade.trimmed().compare(steelGrade.trimmed(), Qt::CaseInsensitive) != 0)
+                || canonicalSteelGrade(steelPriceGrade) != canonicalSteelGrade(steelGrade))
             return QStringLiteral("自定义硅钢价绑定牌号%1，与当前牌号%2不一致。请回循环参数设置该牌号价格并重新寻优，不沿用其他牌号价格。")
                 .arg(steelPriceGrade, steelGrade);
         return {};
@@ -235,9 +250,16 @@ struct CalcInput {
     int waveDepth_mm = 150;           // S45 波纹深
     int waveHeight_mm = 900;          // S46 波纹高
     int wavePitch_mm = 41;            // S47 波纹节距
-    static constexpr double tankRimHighCapacity_mm = 75.0; // >=630kVA箱沿高度；小容量仍75
-    static constexpr double tankWallThicknessOverride_mm = 0.0; // 固定按默认容量/电压规则
-    static constexpr double tankBottomThicknessAdjust_mm = 0.0; // 不另加箱底厚度修正
+    double tankRimTrim_mm = 0.0;      // Q22 箱沿高相对默认 75 mm 的方案微调
+    double impedanceKxTrim = 0.0;     // Q32 Kx 相对默认公式的方案微调
+    std::optional<double> tankRimOverride_mm;
+    std::optional<double> impedanceKxOverride;
+    static constexpr int coreLaminationStages = 15;
+    using LaminationValues = std::array<std::optional<double>, coreLaminationStages>;
+    LaminationValues coreHalfStackOverrides_mm{};
+    double tankWallTrim_mm = 0.0;     // C14 默认厚度上的本方案微调
+    double tankBottomTrim_mm = 0.0;   // C15 默认厚度上的本方案微调
+    double phaseClearanceTrim_mm = 0.0; // B48 相间净距微调，由中心距 B49 应用
     double conservatorWeight_kg = 0.0; // 原表D18手工重量；不是储油柜自动选型模型
     static constexpr double waveLongCountAdjust = 0.0; // 不另加波纹片数修正
     QString tankProcessInputError() const {
@@ -253,7 +275,7 @@ struct CalcInput {
     {
         return useEnterpriseLayerInsulationLimit ? 5300.0 : 4900.0;
     }
-    static constexpr double hvMaxTurnsAdjust = 0.0; // 最大匝数按默认公式取整，不另加减
+    WindingTrims windingTrims; // 方案级分接匝数及油道分配微调
     static constexpr double activePartHvWeightMode = 0.0; // 默认器身重使用绝缘导线重Z21
     static constexpr double hvAxialAllowance_mm = 1.0; // AA28轴向高度按5mm取整后附加量
     static constexpr double hvDuctLayerRule = 0.0; // 固定默认五档油道层序公式

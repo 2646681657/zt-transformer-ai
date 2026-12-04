@@ -125,10 +125,10 @@ void DataQueryPage::loadTree()
     // 硅钢性能曲线：父节点 + 各牌号子节点
     auto *steelRoot = new QTreeWidgetItem(m_tree);
     steelRoot->setText(0, QStringLiteral("硅钢性能曲线"));
-    const auto &curves = db.steelCurves();
-    for (int i = 0; i < curves.size(); ++i) {
+    const auto grades = db.steelGradeChoices();
+    for (int i = 0; i < grades.size(); ++i) {
         auto *child = new QTreeWidgetItem(steelRoot);
-        child->setText(0, curves[i].grade);
+        child->setText(0, grades[i]);
         child->setData(0, RoleCategory, CatSteelCurve);
         child->setData(0, RoleGradeIdx, i);
     }
@@ -187,15 +187,30 @@ void DataQueryPage::showTable(int category, int gradeIdx)
 
     switch (category) {
     case CatSteelCurve: {
-        const auto &curves = db.steelCurves();
-        if (gradeIdx < 0 || gradeIdx >= curves.size())
+        const auto grades = db.steelGradeChoices();
+        if (gradeIdx < 0 || gradeIdx >= grades.size())
             break;
+        const auto grade = grades.at(gradeIdx);
+        const auto losses = DesignDatabase::enterpriseSteelData(grade).value(QStringLiteral("losses")).toArray();
         setColumns({QStringLiteral("序号"),
                     QStringLiteral("磁密 B (T)"),
                     QStringLiteral("单位铁损 (W/kg)"),
                     QStringLiteral("磁化容量 (VA/kg)")});
-        for (const auto &pt : curves[gradeIdx].points) {
-            appendRow({num(pt.index), num(pt.b), num(pt.wPerKg), num(pt.vaPerKg)});
+        if (losses.isEmpty()) {
+            for (const auto &curve : db.steelCurves()) {
+                if (curve.grade.trimmed().compare(grade, Qt::CaseInsensitive) != 0) continue;
+                for (const auto &point : curve.points)
+                    appendRow({num(point.index), num(point.b), num(point.wPerKg), num(point.vaPerKg)});
+                break;
+            }
+            break;
+        }
+        for (qsizetype i = 0; i < losses.size(); ++i) {
+            const double flux = (105 + i) / 100.0;
+            double magnetization = 0;
+            const bool available = db.steelMagnetizationPerKgInterp(grade, flux, magnetization);
+            appendRow({num(i + 1), num(flux), num(losses.at(i).toDouble()),
+                       available ? num(magnetization) : QStringLiteral("—")});
         }
         break;
     }

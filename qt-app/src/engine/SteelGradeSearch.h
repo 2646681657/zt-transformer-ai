@@ -5,29 +5,15 @@
 #include "DesignDatabase.h"
 #include <QSet>
 
-// 不修改数据库或引擎查表规则；只接受唯一牌号及完整有限的现有性能曲线。
+// 联合寻优仅接受企业表中的牌号，并核对计算数据是否齐全。
 inline QString steelGradeSearchError(const DesignDatabase &db, const QString &name, QString *canonical = nullptr)
 {
-    const QString requested = name.trimmed();
-    const SteelCurve *selected = nullptr;
-    for (const auto &curve : db.steelCurves()) {
-        if (curve.grade.trimmed().compare(requested, Qt::CaseInsensitive) != 0) continue;
-        if (selected) return QStringLiteral("牌号%1在数据库中重复，不能用于联合寻优。").arg(requested);
-        selected = &curve;
-    }
-    if (!selected) return QStringLiteral("牌号%1未收录，请重新勾选有效牌号。").arg(requested);
-    const QString grade = selected->grade.trimmed();
-    double minT = 0.0, maxT = 0.0;
-    if (CalcInput::thicknessFromSteelGrade(grade) <= 0.0 || selected->points.size() < 2
-            || !db.steelCurveRange(grade, minT, maxT))
-        return QStringLiteral("牌号%1片厚格式或磁密曲线无效，不能用于联合寻优。").arg(grade);
-    for (const auto &point : selected->points) {
-        // 加载器缺失数值会落为0；正磁密点要求正铁损/磁化容量，避免把缺数据当零损耗材料。
-        if (!std::isfinite(point.wPerKg) || point.wPerKg <= 0.0
-                || !std::isfinite(point.vaPerKg) || point.vaPerKg <= 0.0)
-            return QStringLiteral("牌号%1缺少有效铁损/磁化容量数据，不能用于联合寻优。").arg(grade);
-    }
-    if (canonical) *canonical = grade;
+    const QString requested = CalcInput::canonicalSteelGrade(name);
+    if (!db.steelGradeChoices().contains(requested))
+        return QStringLiteral("牌号%1未收录，请从企业表的11个牌号中重新选择。").arg(requested);
+    if (!db.steelGradeExists(requested))
+        return QStringLiteral("牌号%1的工艺系数、单价或励磁容量数据待补，暂不能用于联合寻优。").arg(requested);
+    if (canonical) *canonical = requested;
     return {};
 }
 

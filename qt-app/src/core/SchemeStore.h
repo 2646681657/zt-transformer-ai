@@ -52,6 +52,7 @@ inline QJsonObject toJson(const CalcInput &in)
     o.insert(QStringLiteral("stackFactor"), in.stackFactor);
     o.insert(QStringLiteral("steelThickness_mm"), in.steelThickness_mm);
     o.insert(QStringLiteral("steelGrade"), in.steelGrade);
+    if (in.useBaowuSteel) o.insert(QStringLiteral("useBaowuSteel"), true);
     o.insert(QStringLiteral("useCustomSteelPrice"), in.useCustomSteelPrice);
     // 两种模式均显式记录实际采用的价格；内置模式始终为17，不受闲置字段影响。
     o.insert(QStringLiteral("steelPricePerKg"), in.useCustomSteelPrice ? in.steelPricePerKg : 17.0);
@@ -135,6 +136,43 @@ inline QJsonObject toJson(const CalcInput &in)
     o.insert(QStringLiteral("waveDepth_mm"), in.waveDepth_mm);
     o.insert(QStringLiteral("waveHeight_mm"), in.waveHeight_mm);
     o.insert(QStringLiteral("wavePitch_mm"), in.wavePitch_mm);
+    if (in.tankWallTrim_mm != 0.0)
+        o.insert(QStringLiteral("tankWallTrim_mm"), in.tankWallTrim_mm);
+    if (in.tankBottomTrim_mm != 0.0)
+        o.insert(QStringLiteral("tankBottomTrim_mm"), in.tankBottomTrim_mm);
+    if (in.phaseClearanceTrim_mm != 0.0)
+        o.insert(QStringLiteral("phaseClearanceTrim_mm"), in.phaseClearanceTrim_mm);
+    if (in.tankRimTrim_mm != 0.0)
+        o.insert(QStringLiteral("tankRimTrim_mm"), in.tankRimTrim_mm);
+    if (in.impedanceKxTrim != 0.0)
+        o.insert(QStringLiteral("impedanceKxTrim"), in.impedanceKxTrim);
+    if (in.tankRimOverride_mm)
+        o.insert(QStringLiteral("tankRimOverride_mm"), *in.tankRimOverride_mm);
+    if (in.impedanceKxOverride)
+        o.insert(QStringLiteral("impedanceKxOverride"), *in.impedanceKxOverride);
+    const auto saveLamination = [&o](const QString &key, const CalcInput::LaminationValues &values) {
+        QJsonArray entries;
+        int last = -1;
+        for (int stage = 0; stage < int(values.size()); ++stage)
+            if (values[stage]) last = stage;
+        if (last < 0) return;
+        for (int stage = 0; stage <= last; ++stage)
+            entries.append(values[stage] ? QJsonValue(*values[stage]) : QJsonValue(QJsonValue::Null));
+        o.insert(key, entries);
+    };
+    saveLamination(QStringLiteral("coreHalfStackOverrides_mm"), in.coreHalfStackOverrides_mm);
+    const auto &trims = in.windingTrims;
+    const auto trimArray = [](const std::array<int, 5> &values) {
+        QJsonArray result;
+        for (int value : values) result.append(value);
+        return result;
+    };
+    const std::array<int, 5> zeroTrims{};
+    if (trims.maxTap || trims.minTap || trims.hvDuctLayers != zeroTrims || trims.lvDuctTurns != zeroTrims) {
+        o.insert(QStringLiteral("windingTrims"), QJsonObject{
+            {"maxTap", trims.maxTap}, {"minTap", trims.minTap},
+            {"hvDuctLayers", trimArray(trims.hvDuctLayers)}, {"lvDuctTurns", trimArray(trims.lvDuctTurns)}});
+    }
     o.insert("conservatorWeight_kg",in.conservatorWeight_kg);
     o.insert(QStringLiteral("phaseGapBase_mm"), in.phaseGapBase_mm);
     o.insert(QStringLiteral("refFluxDens_T"), in.refFluxDens_T);
@@ -287,6 +325,7 @@ inline CalcInput fromJson(const QJsonObject &o)
     in.stackFactor = num("stackFactor", in.stackFactor);
     in.steelThickness_mm = num("steelThickness_mm", in.steelThickness_mm);
     in.steelGrade = o.value(QStringLiteral("steelGrade")).toString(in.steelGrade);
+    in.useBaowuSteel = o.value(QStringLiteral("useBaowuSteel")).toBool(false);
     const auto customSteel = o.value(QStringLiteral("useCustomSteelPrice"));
     // 旧方案无字段时保持17基价；显式非法新字段不能静默按旧方案迁移。
     in.useCustomSteelPrice = o.contains(QStringLiteral("useCustomSteelPrice"))
@@ -423,6 +462,30 @@ inline CalcInput fromJson(const QJsonObject &o)
     in.waveDepth_mm = integ("waveDepth_mm", in.waveDepth_mm);
     in.waveHeight_mm = integ("waveHeight_mm", in.waveHeight_mm);
     in.wavePitch_mm = integ("wavePitch_mm", in.wavePitch_mm);
+    in.tankWallTrim_mm = num("tankWallTrim_mm", 0.0);
+    in.tankBottomTrim_mm = num("tankBottomTrim_mm", 0.0);
+    in.phaseClearanceTrim_mm = num("phaseClearanceTrim_mm", 0.0);
+    in.tankRimTrim_mm = num("tankRimTrim_mm", 0.0);
+    in.impedanceKxTrim = num("impedanceKxTrim", 0.0);
+    if (o.value(QStringLiteral("tankRimOverride_mm")).isDouble())
+        in.tankRimOverride_mm = num("tankRimOverride_mm", 0.0);
+    if (o.value(QStringLiteral("impedanceKxOverride")).isDouble())
+        in.impedanceKxOverride = num("impedanceKxOverride", 0.0);
+    const auto loadLamination = [&o](const QString &key, CalcInput::LaminationValues &values) {
+        const auto entries = o.value(key).toArray();
+        for (int stage = 0; stage < int(values.size()) && stage < entries.size(); ++stage)
+            if (entries.at(stage).isDouble()) values[stage] = entries.at(stage).toDouble();
+    };
+    loadLamination(QStringLiteral("coreHalfStackOverrides_mm"), in.coreHalfStackOverrides_mm);
+    const auto windingTrims = o.value(QStringLiteral("windingTrims")).toObject();
+    in.windingTrims.maxTap = windingTrims.value(QStringLiteral("maxTap")).toInt();
+    in.windingTrims.minTap = windingTrims.value(QStringLiteral("minTap")).toInt();
+    const auto hvTrims = windingTrims.value(QStringLiteral("hvDuctLayers")).toArray();
+    const auto lvTrims = windingTrims.value(QStringLiteral("lvDuctTurns")).toArray();
+    for (int i = 0; i < 5; ++i) {
+        if (i < hvTrims.size()) in.windingTrims.hvDuctLayers[i] = hvTrims.at(i).toInt();
+        if (i < lvTrims.size()) in.windingTrims.lvDuctTurns[i] = lvTrims.at(i).toInt();
+    }
     const auto tankNumber=[&o](const char *key,double fallback){return o.contains(QLatin1String(key))?o.value(QLatin1String(key)).toDouble(std::numeric_limits<double>::quiet_NaN()):fallback;};
     in.conservatorWeight_kg=tankNumber("conservatorWeight_kg",in.conservatorWeight_kg);
     in.phaseGapBase_mm = num("phaseGapBase_mm", in.phaseGapBase_mm);

@@ -39,7 +39,7 @@ inline std::optional<OptimizationSettings> edit(QWidget *parent, const Optimizat
     expand->setEnabled(current.enhancedCoverage);
     options.addRow(expand);
     auto *rounds = new QSpinBox(&dlg);
-    rounds->setRange(1, 5);
+    rounds->setRange(1, OptimizationSettings::maximumExpansionRounds);
     rounds->setValue(current.maxExpansionRounds);
     rounds->setEnabled(current.enhancedCoverage && expand->isChecked());
     options.addRow(QStringLiteral("最大扩展轮数："), rounds);

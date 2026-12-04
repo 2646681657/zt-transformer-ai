@@ -70,7 +70,8 @@ struct OptimizationSettings {
     CraftConstraints craftConstraints;
     static constexpr int maximumCombinations = 100000;
     static constexpr int fineSeedLimit = 3;
-    static constexpr int maximumFineRounds = 5;
+    static constexpr int maximumFineRounds = 15;
+    static constexpr int maximumExpansionRounds = 15;
     static constexpr double improvementThreshold_pct = 0.01;
     static constexpr int stagnationRoundLimit = 2;
     int maxFineRounds = 3; // 仅多轮模式使用；粗搜不计入细搜轮数
@@ -153,8 +154,8 @@ struct OptimizationSettings {
             return QStringLiteral("总处理预算须为1000至10000000。");
         if (enhancedCoverage && (centerLimit < 3 || centerLimit > 12))
             return QStringLiteral("增强细搜中心数须为3至12。");
-        if (enhancedCoverage && expandCoverage && (maxExpansionRounds < 1 || maxExpansionRounds > 5))
-            return QStringLiteral("最大扩展轮数须为1至5。");
+        if (enhancedCoverage && expandCoverage && (maxExpansionRounds < 1 || maxExpansionRounds > maximumExpansionRounds))
+            return QStringLiteral("最大扩展轮数须为1至%1。").arg(maximumExpansionRounds);
         const QString craftError = craftConstraints.validationError();
         if (!craftError.isEmpty()) return craftError;
         const auto materialPriceError = materialPrices.validationError();
@@ -174,7 +175,7 @@ struct OptimizationSettings {
                 const QString identity = steelGrades[i].trimmed().toUpper();
                 if (CalcInput::thicknessFromSteelGrade(steelGrades[i]) <= 0.0
                         || identities.contains(identity)
-                        || identity != selectedSteelGrades[i].trimmed().toUpper())
+                        || identity != CalcInput::canonicalSteelGrade(selectedSteelGrades[i]))
                     return QStringLiteral("牌号快照须与显式选择一致、唯一且片厚格式有效，不允许静默替换。");
                 identities.append(identity);
             }
@@ -182,7 +183,7 @@ struct OptimizationSettings {
         if (steelPricing == CustomSteelPrices) {
             const auto grades = searchSteelGrade ? steelGrades : QStringList{base.steelGrade};
             for (const auto &grade : grades) {
-                const double price = steelGradePrices.value(grade.trimmed().toUpper(), 0.0);
+                const double price = steelGradePrices.value(CalcInput::canonicalSteelGrade(grade), 0.0);
                 if (!std::isfinite(price) || price <= 0.0 || price > 99999.0)
                     return QStringLiteral("牌号%1缺少有效自定义单价，请填写大于0、不超过99999元/kg的价格；不自动套用17元/kg或报价页价格。")
                         .arg(grade);

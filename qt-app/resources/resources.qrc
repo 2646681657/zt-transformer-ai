@@ -1,6 +1,8 @@
 <RCC>
     <qresource prefix="/">
         <file>data/design_data.json</file>
+        <file>data/ellipse_core_widths.json</file>
+        <file>data/enterprise_steel_materials.json</file>
         <file>scripts/solidworks_parametric.ps1</file>
         <file>styles/ztf_theme.qss</file>
         <file>icons/app_icon.svg</file>

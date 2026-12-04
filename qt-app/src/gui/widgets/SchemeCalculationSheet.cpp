@@ -7,6 +7,7 @@
 #include "TankDimensionsPanel.h"
 #include "HvCoilFormNotes.h"
 #include "ElectromagneticEngine.h"
+#include "DesignDatabase.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -23,7 +24,12 @@
 #include <QSignalBlocker>
 #include <QEvent>
 #include <QKeyEvent>
+#include <QHelpEvent>
+#include <QDoubleValidator>
+#include <QResizeEvent>
 #include <QToolTip>
+#include <QMenu>
+#include <memory>
 #include <functional>
 #include <tuple>
 #include <QStyledItemDelegate>
@@ -33,6 +39,9 @@
 #include <QPushButton>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <limits>
 #include <QTabWidget>
 #include <QTextBrowser>
 #include <QTimer>
@@ -45,7 +54,6 @@
 #include "SchemeStore.h"
 #include <QPrinter>
 #include <QApplication>
-#include <QWheelEvent>
 #include <QPainter>
 #include <QLayout>
 
@@ -55,6 +63,78 @@ constexpr int sheetWrap = Qt::TextWordWrap | Qt::TextWrapAnywhere;
 constexpr int sheetTextInset = 3;
 
 constexpr int sheetRowHeight = 26;
+constexpr int laminationRow = 16;
+constexpr int laminationColumn = 4;
+constexpr int laminationRowCount = 4;
+constexpr int laminationColumnCount = 15;
+constexpr int reclaimedRows = 2;
+constexpr int laminationDisplayRow = laminationRow - reclaimedRows;
+constexpr int laminationDisplayRows = laminationRowCount + reclaimedRows;
+constexpr int mainLaminationCount = 11;
+constexpr std::array<const char *, 15> coreWidthAddresses{
+    "G17","H17","I17","J17","K17","L17","M17","N17","O17","Q17","S17","F19","G19","H19","I19"};
+constexpr std::array<const char *, 15> coreStackAddresses{
+    "G18","H18","I18","J18","K18","L18","M18","N18","O18","Q18","S18","F20","G20","H20","I20"};
+struct DimensionTrimCell {
+    const char *address;
+    const char *name;
+    int row;
+    int column;
+    double CalcInput::*value;
+    int decimals = 0;
+    double step = 1.0;
+    const char *unit = "mm";
+};
+constexpr DimensionTrimCell dimensionTrimCells[] = {
+    {"C14", "箱壁厚度", 13, 2, &CalcInput::tankWallTrim_mm},
+    {"C15", "箱底厚度", 14, 2, &CalcInput::tankBottomTrim_mm},
+    {"B48", "相间净距", 47, 1, &CalcInput::phaseClearanceTrim_mm},
+};
+enum class ActualValueMode { Automatic, LegacyTrim, Manual };
+struct ActualValueCell {
+    const char *address;
+    const char *name;
+    int row;
+    int column;
+    int decimals;
+    double CalcInput::*legacyTrim;
+    std::optional<double> CalcInput::*overrideValue;
+};
+constexpr ActualValueCell actualValueCells[] = {
+    {"C13", "箱沿高（mm，简图 Q22）", 12, 2, 0, &CalcInput::tankRimTrim_mm, &CalcInput::tankRimOverride_mm},
+};
+constexpr int kxRow = 31;
+constexpr int kxOverrideColumn = 18;
+ActualValueMode actualValueMode(const QWidget *editor)
+{
+    return static_cast<ActualValueMode>(editor->property("actualValueMode").toInt());
+}
+const QStringList windingTrimAddresses = {
+    QStringLiteral("V8"), QStringLiteral("AA8"),
+    QStringLiteral("Z30"), QStringLiteral("Z31"), QStringLiteral("Z32"), QStringLiteral("Z33"), QStringLiteral("Z34"),
+    QStringLiteral("AF10"), QStringLiteral("AG10"), QStringLiteral("AH10"), QStringLiteral("AI10"), QStringLiteral("AJ10"),
+};
+int gridRow(int sourceRow, int column)
+{
+    return sourceRow >= 6 && sourceRow < laminationRow
+        && column >= laminationColumn && column < laminationColumn + laminationColumnCount
+        ? sourceRow - reclaimedRows : sourceRow;
+}
+
+int worksheetRow(int row, int column)
+{
+    return row >= 4 && row < laminationDisplayRow
+        && column >= laminationColumn && column < laminationColumn + laminationColumnCount
+        ? row + reclaimedRows : row;
+}
+
+QString worksheetAddress(int row, int column)
+{
+    QString letters;
+    for (int index = column + 1; index > 0; index = (index - 1) / 26)
+        letters.prepend(QChar('A' + (index - 1) % 26));
+    return letters + QString::number(worksheetRow(row, column) + 1);
+}
 
 bool isInputReturn(QEvent *event)
 {
@@ -73,6 +153,7 @@ int inputGroup(int row, int column)
 {
     enum { An3, BasicAndPerformance, Core, Tank, Clearance, HighVoltage, LowVoltage, MainDuct };
     if (row < 0) return An3;
+    row = worksheetRow(row, column);
     if (column < 19) {
         if (row < 11) return BasicAndPerformance;
         if (row < 20 && column >= 4) return Core;
@@ -113,8 +194,16 @@ void drawSheetText(QPainter &painter, const QRectF &rect, int alignment, const Q
 
 QString compactResultText(int row, int col, QString value)
 {
+    bool laminationValue = false;
+    if (row >= laminationRow && row < laminationRow + laminationRowCount) {
+        const auto &addresses = (row - laminationRow) % 2 == 0 ? coreWidthAddresses : coreStackAddresses;
+        for (int stage = 0; stage < int(addresses.size()); ++stage)
+            if (col == addresses[stage][0] - 'A' && (row >= laminationRow + 2) == (stage >= mainLaminationCount))
+                laminationValue = true;
+    }
     // Keep fixed precision for the worksheet's percentage results.
-    if (row < 27 || (col == 16 && (row == 33 || row == 34))
+    if ((row < 27 && !laminationValue && !((row == 18 || row == 19) && col == 10))
+            || (col == 16 && (row == 33 || row == 34))
             || (row == 42 && col == 15) || (row == 44 && col == 26)
             || !value.contains(QLatin1Char('.')) || !value.endsWith(QLatin1Char('0')))
         return value;
@@ -125,6 +214,162 @@ QString compactResultText(int row, int col, QString value)
     if (value.endsWith(QLatin1Char('.'))) value.chop(1);
     return value;
 }
+
+class CoreLaminationPanel final : public QWidget {
+public:
+    CoreLaminationPanel(QTableWidget *table, const CalcInput &input) : QWidget(table), m_table(table)
+    {
+        setObjectName(QStringLiteral("coreLaminationPanel"));
+        setAccessibleName(QStringLiteral("铁芯片宽、叠厚与几何尺寸"));
+        setProperty("worksheetLabelBlock", true);
+        const auto &values = input.coreHalfStackOverrides_mm;
+        for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage) {
+            auto *edit = new QLineEdit(this);
+            edit->setObjectName(QStringLiteral("coreLamination_1_%1").arg(stage + 1));
+            edit->setProperty("laminationOverride", true);
+            edit->setAlignment(Qt::AlignCenter);
+            edit->setFrame(false);
+            edit->setTextMargins(0, 0, 0, 0);
+            edit->setStyleSheet(QStringLiteral("QLineEdit {padding:0; border:1px solid #C9D8CE; font-size:12px;}"
+                                               "QLineEdit:disabled {background:#F4F7F5;}"));
+            auto *validator = new QDoubleValidator(0, 9999, 4, edit);
+            auto locale = QLocale::c();
+            locale.setNumberOptions(QLocale::RejectGroupSeparator);
+            validator->setLocale(locale);
+            validator->setNotation(QDoubleValidator::StandardNotation);
+            edit->setValidator(validator);
+            const QString title = QStringLiteral("第%1级叠厚修改值（mm）").arg(stage + 1);
+            edit->setAccessibleName(title);
+            edit->setToolTip(title + QStringLiteral("：填写实际采用的单侧叠厚，0 表示停用该级，清空恢复自动。"));
+            if (values[stage]) edit->setText(QString::number(*values[stage], 'g', 12));
+            m_edits[stage] = edit;
+        }
+        connect(table->model(), &QAbstractItemModel::dataChanged, this,
+            [this](const QModelIndex &first, const QModelIndex &last) {
+                if (last.row() >= laminationRow && first.row() < laminationRow + laminationRowCount
+                    && last.column() >= laminationColumn && first.column() < laminationColumn + laminationColumnCount)
+                    update();
+            });
+    }
+
+    const auto &edits() const { return m_edits; }
+
+    void writeValues(CalcInput &input) const
+    {
+        for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage) {
+            const auto *edit = m_edits[stage];
+            input.coreHalfStackOverrides_mm[stage] = edit->text().trimmed().isEmpty() || !edit->hasAcceptableInput()
+                ? std::nullopt : std::optional<double>(edit->text().toDouble());
+        }
+    }
+
+    void setOutputMode()
+    {
+        m_output = true;
+        for (auto *edit : m_edits) edit->hide();
+        update();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QWidget::resizeEvent(event);
+        if (m_output) return;
+        const qreal rowHeight = (height() - 1.0) / 5;
+        for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage) {
+            const QRectF bounds = stageRectangle(stage, 2 * rowHeight, rowHeight);
+            m_edits[stage]->setGeometry(bounds.toRect().adjusted(1, 1, -1, -1));
+        }
+    }
+
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.fillRect(rect(), Qt::white);
+        painter.setFont(m_table->font());
+        visitCells([&](const QRectF &bounds, const QTableWidgetItem *item, const QString &caption) {
+            painter.setPen(QColor("#C9D8CE"));
+            painter.drawRect(bounds);
+            painter.setPen(item && item->foreground().style() != Qt::NoBrush
+                ? item->foreground().color() : m_table->palette().color(QPalette::Text));
+            drawSheetText(painter, bounds.adjusted(2, 0, -2, 0), Qt::AlignCenter,
+                          item ? item->text() : caption);
+        });
+    }
+
+    bool event(QEvent *event) override
+    {
+        if (event->type() != QEvent::ToolTip) return QWidget::event(event);
+        auto *help = static_cast<QHelpEvent *>(event);
+        QString tip;
+        visitCells([&](const QRectF &bounds, const QTableWidgetItem *item, const QString &caption) {
+            if (!bounds.contains(help->pos())) return;
+            tip = item ? worksheetAddress(item->row(), item->column()) + QLatin1Char('\n') + item->toolTip()
+                       : caption == QStringLiteral("—") ? QStringLiteral("预留级暂无片宽和叠厚结果。") : caption;
+        });
+        if (tip.isEmpty()) QToolTip::hideText();
+        else QToolTip::showText(help->globalPos(), tip, this);
+        return true;
+    }
+
+private:
+    qreal stageWidth() const { return (width() - 1.0) / (ParamTableWidget::displayedCoreStages + 3); }
+    QRectF stageRectangle(int stage, qreal top, qreal rowHeight) const
+    {
+        return QRectF((3 + stage) * stageWidth(), top, stageWidth(), rowHeight);
+    }
+
+    template<typename Visitor>
+    void visitCells(Visitor visit) const
+    {
+        const qreal rowHeight = (height() - 1.0) / (m_output ? 4 : 5);
+        constexpr qreal captionUnits = 1.35;
+        constexpr qreal shapeUnits = 1.65;
+        const qreal captionWidth = captionUnits * stageWidth();
+        const qreal shapeWidth = shapeUnits * stageWidth();
+        for (int row = 0; row < 2; ++row) {
+            const qreal top = row * rowHeight;
+            visit(QRectF(0, top, captionWidth, rowHeight), row == 0 ? m_table->item(laminationRow, 4) : nullptr,
+                  QStringLiteral("叠厚"));
+            visit(QRectF(captionWidth, top, shapeWidth, rowHeight),
+                  m_table->item(laminationRow + row, 5), {});
+            for (int stage = 0; stage < ParamTableWidget::displayedCoreStages; ++stage) {
+                const QRectF bounds = stageRectangle(stage, top, rowHeight);
+                if (stage >= int(coreWidthAddresses.size())) {
+                    visit(bounds, nullptr, QStringLiteral("—"));
+                    continue;
+                }
+                const int sourceRow = laminationRow + row + (stage >= mainLaminationCount ? 2 : 0);
+                const int sourceColumn = coreWidthAddresses[stage][0] - 'A';
+                visit(bounds, m_table->item(sourceRow, sourceColumn), {});
+            }
+            if (row == 1 && !m_output) {
+                const qreal editTop = top + rowHeight;
+                visit(QRectF(0, editTop, captionWidth + shapeWidth, rowHeight), nullptr,
+                      QStringLiteral("叠厚修改值"));
+                for (int stage = 0; stage < ParamTableWidget::displayedCoreStages; ++stage)
+                    visit(stageRectangle(stage, editTop, rowHeight), nullptr,
+                          stage < CalcInput::coreLaminationStages ? QString() : QStringLiteral("—"));
+            }
+        }
+        const std::array<QString, 6> captions{
+            QStringLiteral("短轴长"), QStringLiteral("大圆半径"), QStringLiteral("圆心到轴"),
+            QStringLiteral("交接点高"), QStringLiteral("弦高查表片宽"), QStringLiteral("余叠厚")};
+        constexpr std::array<int, 6> valueRows{19, 19, 19, 19, 18, 19};
+        constexpr std::array<int, 6> valueColumns{11, 12, 14, 17, 10, 10};
+        const qreal geometryWidth = (width() - 1.0) / captions.size();
+        for (int index = 0; index < int(captions.size()); ++index) {
+            const qreal left = index * geometryWidth;
+            visit(QRectF(left, (m_output ? 2 : 3) * rowHeight, geometryWidth, rowHeight), nullptr, captions[index]);
+            visit(QRectF(left, (m_output ? 3 : 4) * rowHeight, geometryWidth, rowHeight),
+                  m_table->item(valueRows[index], valueColumns[index]), {});
+        }
+    }
+
+    QTableWidget *m_table;
+    std::array<QLineEdit *, CalcInput::coreLaminationStages> m_edits{};
+    bool m_output = false;
+};
 
 // Each run is [vertical, boundary, start, end, weight] in worksheet coordinates.
 void drawLowerSheetBorders(QPainter &painter, const QVector<qreal> &x, const QVector<qreal> &y)
@@ -173,13 +418,6 @@ protected:
                                             QPalette::ButtonText));
         drawSheetText(painter, field.adjusted(1, 0, -1, 0), Qt::AlignCenter, option.currentText);
     }
-};
-
-class TankFormComboBox final : public SheetComboBox {
-public:
-    using SheetComboBox::SheetComboBox;
-protected:
-    void wheelEvent(QWheelEvent *event) override { event->ignore(); }
 };
 
 class CalculationSheetGrid final : public QTableWidget {
@@ -497,15 +735,17 @@ auto sheetGroups(const CalcResult &result)
     }
     // Exact workbook addresses are local to the 计算单 worksheet (not Sheet1).
     QVector<QStringList> original;
-    const auto at = [&](const char *addresses, double value, int precision) {
+    const auto at = [&](const char *addresses, double value, int precision, const QString &note = QString()) {
         for (const auto &address : QString::fromLatin1(addresses).split(QLatin1Char(' ')))
-            original.append({address, result.sheetLayoutSnapshotAvailable ? snapshotValue(value, precision) : QStringLiteral("待重新计算"), QString()});
+            original.append({address, result.sheetLayoutSnapshotAvailable ? snapshotValue(value, precision) : QStringLiteral("待重新计算"), QString(), note});
     };
     at("AC4", result.core.turnVoltage_V, 4);
     at("C9 N14", result.core.coreWeight_kg, 1);
     at("F14", result.core.coreArea_cm2, 2);
     at("F16", result.core.fluxDensity_core_T, 3);
+    at("H16", result.core.coreLossPerKg_W, 4, QStringLiteral("心柱单位铁损，按心柱实际磁密查表，单位 W/kg。铁轭单位铁损见铁芯明细。"));
     at("J16", result.core.magCapacity_vaPerKg, 3);
+    at("M16", result.core.coreLossCraftCoef, 3, QStringLiteral("本次实际采用的心柱铁损工艺系数。铁轭工艺系数见铁芯明细。"));
     at("O16 M10", result.core.noLoadLoss_W, 1);
     at("R16 O10", result.core.noLoadCurrent_pct, 2);
     at("P12", result.core.majorAngle_deg, 0);
@@ -574,7 +814,7 @@ auto sheetGroups(const CalcResult &result)
     at("H26 L26", result.mass.tankLength_mm, 1);
     at("J27 O24", result.mass.tankHeight_mm, 1);
     at("Q30", result.impedance.axialDifference_mm, 2);
-    at("Q32", result.impedance.kx, 2);
+    at("Q32", result.calculationSheetDetails.value(QStringLiteral("Q32"), {result.impedance.kx, 2}).first, 2);
     at("Q33", result.impedance.hx_mm, 1);
     at("Q34", result.impedance.resistanceDrop_pct, 2);
     at("Q35 R10", result.impedance.impedance_pct, 2);
@@ -603,15 +843,16 @@ auto sheetGroups(const CalcResult &result)
     at("AK50", result.thermal.lvLayerCorrection_K, 2);
     at("AK51", result.thermal.lvRiseAboveOil_K, 2);
     at("AG43", result.thermal.mainDuctSecond_mm, 2);
-    const char *widthCells[] = {"G17","H17","I17","J17","K17","L17","M17","N17","O17","Q17","S17","F19","G19","H19","I19"};
-    const char *stackCells[] = {"G18","H18","I18","J18","K18","L18","M18","N18","O18","Q18","S18","F20","G20","H20","I20"};
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < int(coreWidthAddresses.size()); ++i) {
         // The direct calculation dialog starts without a result. Register every
         // cell now so the first automatic calculation can refresh it in place.
-        if (i < result.core.widths_mm.size()) at(widthCells[i], result.core.widths_mm[i], 0);
-        else original.append({QString::fromLatin1(widthCells[i]), QStringLiteral("—"), QString()});
-        if (i < result.core.stacks_mm.size()) at(stackCells[i], result.core.stacks_mm[i], 2);
-        else original.append({QString::fromLatin1(stackCells[i]), QStringLiteral("—"), QString()});
+        if (i < result.core.widths_mm.size()) {
+            const double width = result.core.widths_mm[i];
+            at(coreWidthAddresses[i], width, width == std::floor(width) ? 0 : 4);
+        }
+        else original.append({QString::fromLatin1(coreWidthAddresses[i]), QStringLiteral("—"), QString()});
+        if (i < result.core.stacks_mm.size()) at(coreStackAddresses[i], result.core.stacks_mm[i], 4);
+        else original.append({QString::fromLatin1(coreStackAddresses[i]), QStringLiteral("—"), QString()});
     }
     for (int i = 0; i < 5; ++i) at(qPrintable(QStringLiteral("Z%1").arg(30+i)), result.winding.ductLayerIdx[i], 0);
     original.append({QStringLiteral("C7"), result.testVoltage.highVoltage, QString()});
@@ -715,7 +956,7 @@ int resultZone(const QString &group, const QString &name)
 SchemeCalculationSheet::SchemeCalculationSheet(const TransformerParams &params,
         const StructureConfig &config, const CalcInput &input, const CalcResult &result,
         bool proMode, QWidget *parent)
-    : QWidget(parent), m_snapshot(result), m_previewBaseInput(input)
+    : QWidget(parent), m_snapshot(result), m_previewBaseInput(input), m_windingTrims(input.windingTrims)
 {
     m_coreShapeName = StructureConfig::coreShapeName(input.coreShape);
     m_coolingName = config.category == StructureConfig::OilImmersed ? QStringLiteral("ONAN") : QStringLiteral("干式（未支持）");
@@ -777,6 +1018,15 @@ SchemeCalculationSheet::SchemeCalculationSheet(const TransformerParams &params,
     supplement->setToolTip(QStringLiteral("查看计算单辅助表及程序设计输入中未放入主表的参数和计算说明"));
     an3Row->addWidget(supplement);
     connect(supplement, &QPushButton::clicked, this, &SchemeCalculationSheet::showSupplement);
+    auto *windings = new QPushButton(QStringLiteral("匝数与油道微调"), this);
+    windings->setObjectName(QStringLiteral("windingTrimButton"));
+    an3Row->addWidget(windings);
+    connect(windings, &QPushButton::clicked, this, [this] { showWindingTrims(); });
+    connect(m_results, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) {
+        if (m_outputMode) return;
+        const QString address = worksheetAddress(row, col);
+        if (windingTrimAddresses.contains(address)) showWindingTrims(address);
+    });
     outer->addLayout(an3Row);
     syncAn3Controls();
     connect(m_an3Raw, &QLineEdit::textChanged, this, [this](const QString &text) {
@@ -927,7 +1177,7 @@ bool SchemeCalculationSheet::eventFilter(QObject *source, QEvent *event)
             if (static_cast<QKeyEvent *>(event)->isAutoRepeat()) return true;
             if (spin) {
                 if (!spin->hasAcceptableInput()) {
-                    showInputError(spin, QStringLiteral("请输入范围内的有效调压数值。"));
+                    showInputError(spin, QStringLiteral("请输入范围内的有效数值。"));
                     return true;
                 }
                 spin->interpretText();
@@ -969,6 +1219,16 @@ void SchemeCalculationSheet::buildInputOrder()
                     addEditor(row, column, spin);
         }
     }
+    for (const auto &trim : dimensionTrimCells)
+        if (auto *container = m_results->cellWidget(trim.row, trim.column))
+            if (auto *editor = container->findChild<QDoubleSpinBox *>())
+                addEditor(trim.row, trim.column, editor);
+    for (const auto &field : actualValueCells)
+        addEditor(field.row, field.column, m_results->cellWidget(field.row, field.column));
+    addEditor(kxRow, kxOverrideColumn, m_results->cellWidget(kxRow, kxOverrideColumn));
+    if (auto *panel = dynamic_cast<CoreLaminationPanel *>(m_results->cellWidget(laminationDisplayRow, laminationColumn)))
+        for (int stage = 0; stage < CalcInput::coreLaminationStages; ++stage)
+            addEditor(laminationDisplayRow + 1, laminationColumn + stage, panel->edits()[stage]);
     const auto order = [](const InputStop &stop) {
         return std::make_tuple(inputGroup(stop.row, stop.column), stop.row, stop.column);
     };
@@ -979,6 +1239,11 @@ void SchemeCalculationSheet::buildInputOrder()
 bool SchemeCalculationSheet::checkInputText(int row, int column, QLineEdit *editor) const
 {
     QString error;
+    if (editor->property("laminationOverride").toBool()) {
+        if (editor->text().isEmpty() || editor->hasAcceptableInput()) return true;
+        showInputError(editor, editor->accessibleName() + QStringLiteral("：请填有效数值，或清空恢复自动。"));
+        return false;
+    }
     if (editor == m_an3Raw) {
         if (m_an3Invalid || !m_input->getParams().hasNonstandardAn3)
             error = QStringLiteral("请输入大于0.34的有效数值。");
@@ -1054,11 +1319,9 @@ void SchemeCalculationSheet::syncInputs()
     };
     const auto params = m_input->getParams();
     show(3,2,QStringLiteral("3"));
-    show(3,5,m_coreShapeName);
     show(16,5,m_coreShapeName);
     if (m_input->calculationConfig().coreShape != StructureConfig::LongRound)
-        show(17,5,QStringLiteral("0 字")); // Original non-long-round F18 literal, not a thickness.
-    show(4,5,StructureConfig::yokeShapeName(m_input->calculationConfig().yokeShape));
+        show(17,5,QStringLiteral("计算"));
     show(5,2,m_coolingName);
     show(20,12,m_tankFormCombo&&m_tankFormCombo->currentIndex()>=0
         ?m_tankFormCombo->currentText():QStringLiteral("未选择油箱型式"));
@@ -1067,8 +1330,13 @@ void SchemeCalculationSheet::syncInputs()
     if (hvMaterial && lvMaterial) {
         const bool copperHv = hvMaterial->currentText() == QStringLiteral("铜");
         const bool copperLv = lvMaterial->currentText() == QStringLiteral("铜箔");
-        show(5,5,copperHv == copperLv ? (copperHv ? QStringLiteral("全铜") : QStringLiteral("全铝"))
-            : (copperHv ? QStringLiteral("高铜低铝") : QStringLiteral("高铝低铜")));
+        if (m_windingMaterialLabel)
+            m_windingMaterialLabel->setText(copperHv == copperLv ? (copperHv ? QStringLiteral("全铜") : QStringLiteral("全铝"))
+                : (copperHv ? QStringLiteral("高铜低铝") : QStringLiteral("高铝低铜")));
+    }
+    if (auto *panel = dynamic_cast<CoreLaminationPanel *>(m_results->cellWidget(laminationDisplayRow, laminationColumn))) {
+        const auto config = m_input->calculationConfig();
+        panel->setEnabled(config.coreShape == StructureConfig::Ellipse && config.yokeShape == StructureConfig::TYoke);
     }
     show(2,5,params.standardMode == TransformerParams::StandardMode::Custom ? QStringLiteral("非标")
         : params.standardMode == TransformerParams::StandardMode::BuiltIn ? QStringLiteral("国标") : QStringLiteral("待确认"));
@@ -1092,13 +1360,39 @@ void SchemeCalculationSheet::syncInputs()
         b.cell->setText(source->text());
         b.cell->setTextAlignment(Qt::AlignCenter);
         auto flags = source->flags();
-        if (m_input->cellWidget(b.row, b.col)) flags &= ~Qt::ItemIsEditable;
+        const bool pitchCell = b.cell->row() == 46 && b.cell->column() == 18;
+        const bool insulationCell = b.cell->row() == 34 && b.cell->column() == 23;
+        auto *worksheetEditor = m_results->cellWidget(b.cell->row(), b.cell->column());
+        if (m_input->cellWidget(b.row, b.col) || ((pitchCell || insulationCell) && worksheetEditor))
+            flags &= ~Qt::ItemIsEditable;
         b.cell->setFlags(flags);
         b.cell->setBackground(QColor(source->flags().testFlag(Qt::ItemIsEditable) ? "#FF00FF" : "#FFFFFF"));
         b.cell->setToolTip(source->toolTip().isEmpty() ? source->text() : source->toolTip());
         if(auto *edit=m_panelInputs.value(b.cell).data()) {
             if(edit->text()!=source->text()){const QSignalBlocker block(edit);edit->setText(source->text());}
             edit->setEnabled(source->flags().testFlag(Qt::ItemIsEditable));
+        }
+        if (pitchCell) {
+            if (auto *pitch = qobject_cast<QSpinBox *>(worksheetEditor)) {
+                bool valid = false;
+                const int value = source->text().toInt(&valid);
+                if (valid && value >= pitch->minimum() && value <= pitch->maximum()
+                    && value != pitch->value()) {
+                    const QSignalBlocker block(pitch);
+                    pitch->setValue(value);
+                }
+            }
+        }
+        if (insulationCell) {
+            if (auto *thickness = qobject_cast<QDoubleSpinBox *>(worksheetEditor)) {
+                bool valid = false;
+                const double value = source->text().toDouble(&valid);
+                if (valid && value >= thickness->minimum() && value <= thickness->maximum()
+                    && std::abs(value - thickness->value()) >= 0.00005) {
+                    const QSignalBlocker block(thickness);
+                    thickness->setValue(value);
+                }
+            }
         }
     }
     updateTankPanel();
@@ -1163,7 +1457,7 @@ void SchemeCalculationSheet::rebuildSheet()
     m_results->clearSpans(); m_results->setRowCount(0);
     m_results->setColumnCount(38); m_results->setRowCount(54);
     m_tankPanel=new TankDimensionsPanel(m_results);
-    m_tankFormCombo=new TankFormComboBox(m_tankPanel);
+    m_tankFormCombo=new SheetComboBox(m_tankPanel);
     m_tankFormCombo->setObjectName(QStringLiteral("sheetTankForm"));
     m_tankFormCombo->addItem(QStringLiteral("波纹油箱"),0);
     m_tankFormCombo->addItem(QStringLiteral("片散油箱"),1);
@@ -1174,13 +1468,19 @@ void SchemeCalculationSheet::rebuildSheet()
     const auto layout = QJsonDocument::fromJson(calculationSheetTemplate).object();
     for (int col = 0; col < 38; ++col)
         m_results->horizontalHeader()->setSectionResizeMode(col, QHeaderView::Fixed);
-    const auto cell = [&](int row, int col, const QString &text, const QString &tip = QString()) {
+    const auto makeItem = [&](int row, int col, const QString &text, const QString &tip = QString()) {
         auto *item = new QTableWidgetItem(text);
         item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
         item->setTextAlignment(Qt::AlignCenter);
         item->setToolTip(text.isEmpty() ? tip : tip.isEmpty() ? text : text + QLatin1Char('\n') + tip);
         m_results->setItem(row, col, item);
         return item;
+    };
+    const auto cell = [&](int row, int col, const QString &text, const QString &tip = QString()) {
+        return makeItem(gridRow(row, col), col, text, tip);
+    };
+    const auto supersededStructureCell = [](int row, int col) {
+        return (row == 4 || row == 5) && col >= laminationColumn && col < laminationColumn + laminationColumnCount;
     };
     const auto position = [](const QString &address) {
         int col = 0, index = 0;
@@ -1190,6 +1490,7 @@ void SchemeCalculationSheet::rebuildSheet()
     };
     for (const auto &entry : layout.value(QStringLiteral("cells")).toArray()) {
         const auto a = entry.toArray();
+        if (supersededStructureCell(a[1].toInt(), a[2].toInt())) continue;
         const QString address = a[0].toString();
         auto *item = cell(a[1].toInt(), a[2].toInt(),
             a[4].toBool() ? QStringLiteral("—") : a[3].toString(),
@@ -1201,10 +1502,12 @@ void SchemeCalculationSheet::rebuildSheet()
     }
     for (const auto &entry : layout.value(QStringLiteral("merges")).toArray()) {
         const auto a = entry.toArray();
+        if (supersededStructureCell(a[0].toInt(), a[1].toInt())) continue;
+        if ((a[0].toInt() == 12 || a[0].toInt() == 13) && a[1].toInt() == 15) continue;
         if (a[0].toInt() == 2 && a[1].toInt() >= 9) continue;
         if(a[0].toInt()<27&&a[0].toInt()+a[2].toInt()>20
             &&a[1].toInt()<19&&a[1].toInt()+a[3].toInt()>4)continue;
-        m_results->setSpan(a[0].toInt(), a[1].toInt(), a[2].toInt(), a[3].toInt());
+        m_results->setSpan(gridRow(a[0].toInt(), a[1].toInt()), a[1].toInt(), a[2].toInt(), a[3].toInt());
     }
     m_results->setSpan(18,0,1,2); // Align the tank weight caption with the conservator above.
     m_results->setSpan(18,0,1,2); // Align the tank weight caption with the conservator above.
@@ -1242,7 +1545,7 @@ void SchemeCalculationSheet::rebuildSheet()
             if (auto *source = m_input->cellWidget(f.row,f.col)) {
                 if (auto *editor = mirrorEditor(source)) {
                     if(inTank)m_tankPanel->installEditor(address,editor);
-                    else m_results->setCellWidget(row,col,editor);
+                    else m_results->setCellWidget(value->row(),col,editor);
                 }
             } else if(inTank) {
                 auto *source=m_input->item(f.row,f.col);
@@ -1293,7 +1596,7 @@ void SchemeCalculationSheet::rebuildSheet()
     }
     m_coreShapeCombo->setCurrentIndex(shapeIndex);
     m_coreShapeCombo->setToolTip(QStringLiteral("椭圆形沿用完整计算；圆形/长圆形联动几何及已核实的绕组结果，整机重量、散热及温升待核对，不能确认或寻优。"));
-    m_results->setCellWidget(3,5,m_coreShapeCombo);
+    m_coreShapeCombo->setObjectName(QStringLiteral("sheetCoreShape"));
     connect(m_coreShapeCombo, &QComboBox::currentIndexChanged, this, [this]() {
         const auto shape = static_cast<StructureConfig::CoreShape>(m_coreShapeCombo->currentData().toInt());
         m_coreShapeName = StructureConfig::coreShapeName(shape);
@@ -1311,7 +1614,24 @@ void SchemeCalculationSheet::rebuildSheet()
     }
     m_yokeShapeCombo->setCurrentIndex(yokeIndex);
     m_yokeShapeCombo->setToolTip(QStringLiteral("当前按T形轭计算；同心柱尚无独立对应算法，禁止计算或确认。"));
-    m_results->setCellWidget(4,5,m_yokeShapeCombo);
+    m_yokeShapeCombo->setObjectName(QStringLiteral("sheetYokeShape"));
+    auto *structureBar = new QWidget(m_results);
+    structureBar->setProperty("worksheetLabelBlock", true);
+    auto *structureLayout = new QHBoxLayout(structureBar);
+    structureLayout->setContentsMargins(4, 0, 4, 0);
+    structureLayout->setSpacing(8);
+    m_coreShapeCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_yokeShapeCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    structureLayout->addWidget(m_coreShapeCombo, 1);
+    structureLayout->addWidget(new QLabel(QStringLiteral("铁轭"), structureBar));
+    structureLayout->addWidget(m_yokeShapeCombo, 1);
+    structureLayout->addWidget(new QLabel(QStringLiteral("绕组"), structureBar));
+    m_windingMaterialLabel = new QLabel(structureBar);
+    m_windingMaterialLabel->setAlignment(Qt::AlignCenter);
+    structureLayout->addWidget(m_windingMaterialLabel, 1);
+    m_results->setSpan(3, 5, 1, 1);
+    m_results->setSpan(3, 5, 1, 14);
+    m_results->setCellWidget(3, 5, structureBar);
     connect(m_yokeShapeCombo, &QComboBox::currentIndexChanged, this, [this]() {
         m_input->setCoreSelection(m_input->calculationConfig().coreShape,
             static_cast<StructureConfig::YokeShape>(m_yokeShapeCombo->currentData().toInt()));
@@ -1322,9 +1642,13 @@ void SchemeCalculationSheet::rebuildSheet()
     inputAt(QStringLiteral("K12"),QStringLiteral("直线段长(mm)"));
     inputAt(QStringLiteral("M12"),QStringLiteral("椭圆角(°)"));
     inputAt(QStringLiteral("P14"),QStringLiteral("硅钢片牌号"));
+    cell(12, 17, QStringLiteral("厂家"));
+    for (int row : {12, 13}) {
+        m_results->setSpan(gridRow(row, 15), 15, 1, 2);
+        m_results->setSpan(gridRow(row, 17), 17, 1, 2);
+    }
+    inputAt(QStringLiteral("R14"),QStringLiteral("厂家"));
     inputAt(QStringLiteral("L16"),QStringLiteral("叠片系数"));
-    inputAt(QStringLiteral("H16"),QStringLiteral("原单单位铁损记录(W/kg)"));
-    inputAt(QStringLiteral("M16"),QStringLiteral("原单旧工艺系数记录"));
     inputAt(QStringLiteral("L9"),QStringLiteral("负载损耗标准值(W)"));
     inputAt(QStringLiteral("M9"),QStringLiteral("空载损耗标准值(W)"));
     inputAt(QStringLiteral("O9"),QStringLiteral("空载电流标准值(%)"));
@@ -1372,7 +1696,7 @@ void SchemeCalculationSheet::rebuildSheet()
             const auto p = position(f.key.section(QLatin1Char('\n'),1));
             bool occupied = false;
             for (const auto &b : m_bindings)
-                if (b.cell->row()==p.first && b.cell->column()==p.second) occupied=true;
+                if (b.cell->row()==gridRow(p.first,p.second) && b.cell->column()==p.second) occupied=true;
             if (!occupied) bind(p.first,p.second,f,false);
             representedAddresses.insert(f.key.section(QLatin1Char('\n'),1));
         }
@@ -1436,10 +1760,175 @@ void SchemeCalculationSheet::rebuildSheet()
     }
     for (int r=0; r<m_results->rowCount(); ++r)
         for (int c=0; c<38; ++c)
-            if (!m_results->item(r,c)) cell(r,c,QString());
-    syncInputs(); mergeFieldSpace(); fitColumnsToViewport();
+            if (!m_results->item(r,c)) makeItem(r,c,QString());
+    syncInputs(); mergeFieldSpace();
+    installCoreLaminationPanel();
+    addDimensionEditors();
+    addWindingTrimHints();
+    fitColumnsToViewport();
     buildInputOrder();
     m_results->verticalScrollBar()->setValue(scroll);
+}
+
+void SchemeCalculationSheet::addDimensionEditors()
+{
+    for (const auto &trim : dimensionTrimCells) {
+        auto *cell = m_results->item(trim.row, trim.column);
+        auto *container = new QWidget(m_results);
+        container->setProperty("dimensionTrim", true);
+        auto *layout = new QHBoxLayout(container);
+        layout->setContentsMargins(1, 0, 0, 0);
+        layout->setSpacing(2);
+        auto *actual = new QLabel(cell->text(), container);
+        actual->setAlignment(Qt::AlignCenter);
+        auto *editor = new QDoubleSpinBox(container);
+        editor->setObjectName(QStringLiteral("dimensionTrim_") + QString::fromLatin1(trim.address));
+        editor->setAccessibleName(QString::fromUtf8(trim.name) + QStringLiteral("增减量"));
+        editor->setAlignment(Qt::AlignCenter);
+        editor->setRange(-999.0, 999.0);
+        editor->setDecimals(trim.decimals);
+        editor->setSingleStep(trim.step);
+        editor->setKeyboardTracking(false);
+        editor->setValue(m_previewBaseInput.*trim.value);
+        layout->addWidget(actual);
+        layout->addWidget(editor, 1);
+        cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
+        m_results->setCellWidget(trim.row, trim.column, container);
+        connect(editor, &QDoubleSpinBox::valueChanged, this, [this] { markPending(); });
+    }
+    for (const auto &field : actualValueCells) {
+        auto *cell = m_results->item(field.row, field.column);
+        auto *editor = new QDoubleSpinBox(m_results);
+        editor->setObjectName(QStringLiteral("sheetActual_") + QString::fromLatin1(field.address));
+        editor->setAccessibleName(QString::fromUtf8(field.name));
+        editor->setProperty("dimensionTrim", true);
+        editor->setAlignment(Qt::AlignCenter);
+        editor->setDecimals(field.decimals);
+        editor->setRange(0, 9999);
+        editor->setSpecialValueText(QStringLiteral("待计算"));
+        editor->setSingleStep(field.decimals == 0 ? 1.0 : 0.01);
+        editor->setKeyboardTracking(false);
+        const auto &overrideValue = m_previewBaseInput.*field.overrideValue;
+        const auto mode = overrideValue ? ActualValueMode::Manual
+            : m_previewBaseInput.*field.legacyTrim != 0.0 ? ActualValueMode::LegacyTrim : ActualValueMode::Automatic;
+        editor->setProperty("actualValueMode", int(mode));
+        editor->setValue(overrideValue.value_or(cell->text().trimmed().toDouble()));
+        cell->setFlags(cell->flags() & ~Qt::ItemIsEditable);
+        m_results->setCellWidget(field.row, field.column, editor);
+        connect(editor, &QDoubleSpinBox::valueChanged, this, [this, editor] {
+            editor->setProperty("actualValueMode", int(ActualValueMode::Manual));
+            refreshDimensionValues();
+            markPending();
+        });
+        auto *line = editor->findChild<QLineEdit *>();
+        line->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(line, &QWidget::customContextMenuRequested, this, [this, editor, line](const QPoint &point) {
+            std::unique_ptr<QMenu> menu(line->createStandardContextMenu());
+            menu->addSeparator();
+            auto *automatic = menu->addAction(QStringLiteral("恢复自动计算"));
+            automatic->setEnabled(actualValueMode(editor) != ActualValueMode::Automatic);
+            if (menu->exec(line->mapToGlobal(point)) != automatic) return;
+            editor->setProperty("actualValueMode", int(ActualValueMode::Automatic));
+            editor->setToolTip(QStringLiteral("已恢复自动，待重新计算。"));
+            markPending();
+        });
+    }
+    auto *kxOverride = new QDoubleSpinBox(m_results);
+    kxOverride->setObjectName(QStringLiteral("sheetKxOverride"));
+    kxOverride->setAccessibleName(QStringLiteral("Kx 修改值"));
+    kxOverride->setAlignment(Qt::AlignCenter);
+    kxOverride->setDecimals(2);
+    kxOverride->setRange(0, 9999);
+    kxOverride->setSpecialValueText(QStringLiteral("0"));
+    kxOverride->setSingleStep(0.01);
+    kxOverride->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    kxOverride->setKeyboardTracking(false);
+    const bool legacy = !m_previewBaseInput.impedanceKxOverride && m_previewBaseInput.impedanceKxTrim != 0.0;
+    kxOverride->setProperty("legacyKxTrim", legacy);
+    kxOverride->setValue(m_previewBaseInput.impedanceKxOverride.value_or(legacy ? m_snapshot.impedance.kx : 0.0));
+    m_results->setCellWidget(kxRow, kxOverrideColumn, kxOverride);
+    connect(kxOverride, &QDoubleSpinBox::valueChanged, this, [this, kxOverride] {
+        kxOverride->setProperty("legacyKxTrim", false);
+        refreshDimensionValues();
+        markPending();
+    });
+    for (const auto &binding : m_bindings) {
+        if (binding.cell->row() == 34 && binding.cell->column() == 23) {
+            auto *source = m_input->item(binding.row, binding.col);
+            auto *thickness = new QDoubleSpinBox(m_results);
+            thickness->setObjectName(QStringLiteral("sheetHvLayerInsulation"));
+            thickness->setAccessibleName(QStringLiteral("高压层间绝缘厚度（mm）"));
+            thickness->setToolTip(QStringLiteral("X35 高压层间绝缘实际厚度，每次增减 0.0001 mm。"));
+            thickness->setAlignment(Qt::AlignCenter);
+            thickness->setDecimals(4);
+            thickness->setRange(0.0001, 999.9999);
+            thickness->setSingleStep(0.0001);
+            thickness->setKeyboardTracking(false);
+            thickness->setValue(source->text().toDouble());
+            binding.cell->setFlags(binding.cell->flags() & ~Qt::ItemIsEditable);
+            m_results->setCellWidget(34, 23, thickness);
+            connect(thickness, &QDoubleSpinBox::valueChanged, this, [source](double value) {
+                source->setText(QString::number(value, 'f', 4));
+            });
+        }
+        if (binding.cell->row() != 46 || binding.cell->column() != 18) continue;
+        auto *source = m_input->item(binding.row, binding.col);
+        auto *pitch = new QSpinBox(m_results);
+        pitch->setObjectName(QStringLiteral("sheetWavePitch"));
+        pitch->setAccessibleName(QStringLiteral("波纹节距（mm）"));
+        pitch->setToolTip(QStringLiteral("波纹节距（mm），每次增减 1 mm。"));
+        pitch->setAlignment(Qt::AlignCenter);
+        pitch->setRange(1, 9999);
+        pitch->setKeyboardTracking(false);
+        pitch->setValue(source->text().toInt());
+        binding.cell->setFlags(binding.cell->flags() & ~Qt::ItemIsEditable);
+        m_results->setCellWidget(46, 18, pitch);
+        connect(pitch, &QSpinBox::valueChanged, this, [source](int value) {
+            source->setText(QString::number(value));
+        });
+    }
+    refreshDimensionValues();
+}
+
+void SchemeCalculationSheet::refreshDimensionValues()
+{
+    for (const auto &trim : dimensionTrimCells) {
+        auto *container = m_results->cellWidget(trim.row, trim.column);
+        if (!container) continue;
+        auto *actual = container->findChild<QLabel *>();
+        auto *editor = container->findChild<QDoubleSpinBox *>();
+        const auto *cell = m_results->item(trim.row, trim.column);
+        actual->setText(cell->text());
+        const QString unit = *trim.unit ? QStringLiteral("（%1）").arg(QString::fromLatin1(trim.unit)) : QString();
+        const QString tip = QString::fromUtf8(trim.name) + unit
+            + QStringLiteral("：左侧是已计算值，右侧填写相对默认公式的增减量。0 表示按原公式计算。\n")
+            + cell->toolTip();
+        actual->setToolTip(tip);
+        editor->setToolTip(tip);
+    }
+    for (const auto &field : actualValueCells) {
+        auto *editor = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(field.row, field.column));
+        if (!editor) continue;
+        const auto mode = actualValueMode(editor);
+        const auto *cell = m_results->item(field.row, field.column);
+        if (mode != ActualValueMode::Manual) {
+            const QSignalBlocker block(editor);
+            editor->setValue(cell->text().trimmed().toDouble());
+        }
+        const QString state = mode == ActualValueMode::Manual ? QStringLiteral("手动固定")
+            : mode == ActualValueMode::LegacyTrim ? QStringLiteral("沿用旧方案增减量") : QStringLiteral("按公式自动计算");
+        editor->setToolTip(QString::fromUtf8(field.name) + QStringLiteral("：%1。可直接输入实际值，右键恢复自动。").arg(state));
+        editor->setAccessibleDescription(state);
+    }
+    if (auto *kxOverride = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(kxRow, kxOverrideColumn))) {
+        const bool legacy = kxOverride->property("legacyKxTrim").toBool();
+        if (legacy) {
+            const QSignalBlocker block(kxOverride);
+            kxOverride->setValue(m_snapshot.impedance.kx);
+        }
+        kxOverride->setToolTip(QStringLiteral("Kx 修改值：填 0 使用左侧公式值，填正数则直接采用。")
+            + (legacy ? QStringLiteral("当前沿用旧方案的增减量，输入新值后切换。") : QString()));
+    }
 }
 
 void SchemeCalculationSheet::updateTankPanel(const QMap<QString, QPair<double, int>> *overrides)
@@ -1471,7 +1960,8 @@ void SchemeCalculationSheet::mergeFieldSpace()
     for (const auto &key : {QStringLiteral("leftBorders"), QStringLiteral("windingBorders")}) {
         for (const auto &entry : sourceLayout.value(key).toArray()) {
             const auto boundary = entry.toArray();
-            leftBorders.insert(boundary[0].toInt() * columns + boundary[1].toInt());
+            const int col = boundary[1].toInt();
+            leftBorders.insert(gridRow(boundary[0].toInt(), col) * columns + col);
         }
     }
     QSet<QTableWidgetItem *> boundCells;
@@ -1494,7 +1984,8 @@ void SchemeCalculationSheet::mergeFieldSpace()
         if((!item||item->text().trimmed().isEmpty())&&!m_results->cellWidget(r,c)&&!boundCells.contains(item))continue;
         const int originalWidth=m_results->columnSpan(r,c);
         int end=c+originalWidth;
-        const int boundary=c<19?19:c<29?29:columns;
+        const int boundary = c < 4 && r >= laminationDisplayRow && r < 20 ? 4
+            : c < 19 ? 19 : c < 29 ? 29 : columns;
         while(end<boundary){
             // Explicit source borders stop overflow even when the neighbour is empty.
             if(leftBorders.contains(r*columns+end-1))break;
@@ -1531,6 +2022,26 @@ void SchemeCalculationSheet::mergeFieldSpace()
     }
 }
 
+void SchemeCalculationSheet::installCoreLaminationPanel()
+{
+    m_laminationWidthCells.clear();
+    for (int row = laminationRow; row < laminationRow + laminationRowCount; ++row)
+        for (int col = laminationColumn; col < laminationColumn + laminationColumnCount; ++col)
+            if (m_results->rowSpan(row, col) == 1 && m_results->columnSpan(row, col) == 1)
+                m_laminationWidthCells.append({row, col});
+    for (int row = laminationDisplayRow; row < laminationDisplayRow + laminationDisplayRows; ++row)
+        for (int col = laminationColumn; col < laminationColumn + laminationColumnCount; ++col)
+            if (m_results->rowSpan(row, col) != 1 || m_results->columnSpan(row, col) != 1)
+                m_results->setSpan(row, col, 1, 1);
+    m_results->setSpan(laminationDisplayRow, laminationColumn, laminationDisplayRows, laminationColumnCount);
+    auto *panel = new CoreLaminationPanel(m_results, m_previewBaseInput);
+    const auto config = m_input->calculationConfig();
+    panel->setEnabled(config.coreShape == StructureConfig::Ellipse && config.yokeShape == StructureConfig::TYoke);
+    m_results->setCellWidget(laminationDisplayRow, laminationColumn, panel);
+    for (auto *edit : panel->edits())
+        connect(edit, &QLineEdit::textChanged, this, [this] { markPending(); });
+}
+
 void SchemeCalculationSheet::fitColumnsToViewport()
 {
     if (!m_results || m_results->columnCount()!=38 || m_results->rowCount()<54) return;
@@ -1541,9 +2052,9 @@ void SchemeCalculationSheet::fitColumnsToViewport()
     QVector<int> minimum(38, 18);
     const QFontMetrics metrics(m_results->font());
     const int numericWidth = metrics.horizontalAdvance(QStringLiteral("000.00")) + 4;
-    for (int r=0;r<54;++r) for(int c=0;c<38;++c) {
+    const auto measureCell = [&](int r, int c) {
         auto *item=m_results->item(r,c);
-        if (!item || m_results->columnSpan(r,c)!=1 || m_results->rowSpan(r,c)!=1) continue;
+        if (!item) return;
         const QString name = item->text().trimmed();
         bool isNumber = false;
         name.toDouble(&isNumber);
@@ -1553,7 +2064,13 @@ void SchemeCalculationSheet::fitColumnsToViewport()
             if (!name.isEmpty() && name.size()<=3 && !name.contains(QLatin1Char('\n')))
                 minimum[c]=std::max(minimum[c],std::min(90,metrics.horizontalAdvance(name)+10));
         }
+    };
+    for (int r=0;r<54;++r) for(int c=0;c<38;++c) {
+        if (m_results->columnSpan(r,c) == 1 && m_results->rowSpan(r,c) == 1)
+            measureCell(r, c);
     }
+    for (const auto &[row, col] : m_laminationWidthCells)
+        measureCell(row, col);
     minimum[0]=std::max(minimum[0],metrics.horizontalAdvance(QStringLiteral("相间距"))+26);
     minimum[4]=std::max(minimum[4],metrics.horizontalAdvance(QStringLiteral("标准"))+22);
     minimum[8]=std::max(minimum[8],metrics.horizontalAdvance(QStringLiteral("000.00"))+12);
@@ -1573,6 +2090,26 @@ void SchemeCalculationSheet::fitColumnsToViewport()
     reserveCaption(0, QStringLiteral("相间距"));
     compact[1] = std::max(compact[1], weightCaptionWidth - compact[0]);
     minimum[1] = std::max(minimum[1], compact[1]);
+    if (m_coreShapeCombo) {
+        const int selectorWidth = m_coreShapeCombo->fontMetrics().horizontalAdvance(QStringLiteral("椭圆形")) + 20;
+        compact[5] = std::max(compact[5], selectorWidth);
+        minimum[5] = std::max(minimum[5], compact[5]);
+    }
+    for (const auto &trim : dimensionTrimCells) {
+        if (m_results->cellWidget(trim.row, trim.column)) {
+            const int width = metrics.horizontalAdvance(QStringLiteral("00.0-0.0")) + 24;
+            const int share = (width + m_results->columnSpan(trim.row, trim.column) - 1)
+                / m_results->columnSpan(trim.row, trim.column);
+            for (int col = trim.column; col < trim.column + m_results->columnSpan(trim.row, trim.column); ++col) {
+                compact[col] = std::max(compact[col], share);
+                minimum[col] = std::max(minimum[col], compact[col]);
+            }
+        }
+    }
+    if (m_results->cellWidget(46, 18)) {
+        compact[18] = metrics.horizontalAdvance(QStringLiteral("000")) + 22;
+        minimum[18] = std::max(minimum[18], compact[18]);
+    }
     reserveCaption(11, QStringLiteral("椭圆角"));
     reserveCaption(16, QStringLiteral("大圆心角"));
     reserveCaption(19, QStringLiteral("电密(A/mm²)"));
@@ -1678,6 +2215,7 @@ bool SchemeCalculationSheet::refreshPartialPreview()
             cell->setText(QStringLiteral("待核对"));cell->setForeground(QColor("#93642E"));cell->setToolTip(selectionError);
         }
         m_resultStatus->setText(selectionError);updateTankPanel();
+        refreshDimensionValues();
         if(m_tankPanel)m_tankPanel->setCalculationStatus(selectionError);
         fitTankRows();return true;
     }
@@ -1687,6 +2225,7 @@ bool SchemeCalculationSheet::refreshPartialPreview()
     CalcInput current = m_previewBaseInput;
     ShapeBranchPreview partial;
     if (editorsReady(partial.error) && m_input->collectShapePreviewInput(current, partial.error, segmentPreview)) {
+        captureManualTrims(current);
         if (segmentPreview && captureCoilForm(current, partial.error))
             partial = ElectromagneticEngine::previewSegmentWinding(current);
         else if (!segmentPreview)
@@ -1717,7 +2256,10 @@ bool SchemeCalculationSheet::refreshPartialPreview()
     }
     // F17/F18 are shape-specific header cells, not extra inputs or new rows.
     show(m_results->item(16, 5), QStringLiteral("F17"));
-    show(m_results->item(17, 5), QStringLiteral("F18"));
+    if (config.coreShape != StructureConfig::LongRound && (partial.geometryAvailable || segmentPreview))
+        m_results->item(17, 5)->setText(QStringLiteral("计算"));
+    else
+        show(m_results->item(17, 5), QStringLiteral("F18"));
     m_partialStatus = scope + QLatin1Char('\n') + (segmentPreview ? partial.note + QLatin1Char('\n') : QString())
         + (partial.windingAvailable ? (segmentPreview ? QStringLiteral("本次分段式绕组联动已更新。") : QStringLiteral("本次几何与绕组联动已更新。"))
             : partial.geometryAvailable ? QStringLiteral("本次仅几何联动已更新。") : QStringLiteral("本次部分联动未生成有效数值。"))
@@ -1756,6 +2298,126 @@ bool SchemeCalculationSheet::captureCoilForm(CalcInput &input, QString &error) c
     input.hvCoilFormIdx = form;
     error.clear();
     return true;
+}
+
+void SchemeCalculationSheet::captureManualTrims(CalcInput &input) const
+{
+    input.windingTrims = m_windingTrims;
+    if (auto *panel = dynamic_cast<CoreLaminationPanel *>(m_results->cellWidget(laminationDisplayRow, laminationColumn)))
+        panel->writeValues(input);
+    for (const auto &trim : dimensionTrimCells)
+        if (auto *container = m_results->cellWidget(trim.row, trim.column))
+            if (auto *editor = container->findChild<QDoubleSpinBox *>())
+                input.*trim.value = editor->value();
+    for (const auto &field : actualValueCells) {
+        const auto *editor = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(field.row, field.column));
+        if (!editor || actualValueMode(editor) == ActualValueMode::LegacyTrim) continue;
+        input.*field.legacyTrim = 0;
+        if (actualValueMode(editor) == ActualValueMode::Manual)
+            input.*field.overrideValue = editor->value();
+        else
+            (input.*field.overrideValue).reset();
+    }
+    if (auto *kxOverride = qobject_cast<QDoubleSpinBox *>(m_results->cellWidget(kxRow, kxOverrideColumn))) {
+        if (!kxOverride->property("legacyKxTrim").toBool()) {
+            input.impedanceKxTrim = 0.0;
+            input.impedanceKxOverride = kxOverride->value() > 0.0
+                ? std::optional<double>(kxOverride->value()) : std::nullopt;
+        }
+    }
+}
+
+void SchemeCalculationSheet::addWindingTrimHints()
+{
+    const QString hint = QStringLiteral("\n双击微调，或点击顶部“匝数与油道微调”。");
+    for (const auto &address : windingTrimAddresses) {
+        int split = 0, col = 0;
+        while (address[split].isLetter()) col = col * 26 + address[split++].unicode() - 'A' + 1;
+        if (auto *cell = m_results->item(address.mid(split).toInt() - 1, col - 1)) {
+            if (!cell->toolTip().endsWith(hint)) cell->setToolTip(cell->toolTip() + hint);
+        }
+    }
+}
+
+void SchemeCalculationSheet::showWindingTrims(const QString &focusedAddress)
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle(QStringLiteral("匝数与油道微调"));
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *note = new QLabel(QStringLiteral("在默认公式上增减整数。0 表示沿用公式。同组改好后一起应用。"), &dialog);
+    layout->addWidget(note);
+    auto *groups = new QHBoxLayout;
+    layout->addLayout(groups);
+    const auto addGroup = [&](const QString &title) {
+        auto *group = new QGroupBox(title, &dialog);
+        groups->addWidget(group, 1);
+        return new QFormLayout(group);
+    };
+    auto *taps = addGroup(QStringLiteral("高压分接（匝）"));
+    auto *hv = addGroup(QStringLiteral("高压油道（层）"));
+    auto *lv = addGroup(QStringLiteral("低压油道前分段（匝）"));
+    const auto detail = [&](const QString &address) {
+        const auto found = m_snapshot.calculationSheetDetails.constFind(address);
+        return found == m_snapshot.calculationSheetDetails.cend() ? QStringLiteral("—")
+            : QString::number(found->first, 'f', 0);
+    };
+    struct Entry { QSpinBox *editor; int *value; };
+    QVector<Entry> entries;
+    WindingTrims working = m_windingTrims;
+    QSpinBox *focused = nullptr;
+    const auto add = [&](QFormLayout *form, const QString &address, const QString &label,
+                         const QString &actual, int &value) {
+        auto *spin = new QSpinBox(&dialog);
+        spin->setObjectName(QStringLiteral("windingTrim_") + address);
+        spin->setRange(std::numeric_limits<int>::min(), std::numeric_limits<int>::max());
+        spin->setValue(value);
+        spin->setKeyboardTracking(false);
+        spin->setAccessibleName(label + QStringLiteral("增减量"));
+        form->addRow(QStringLiteral("%1  %2").arg(label, actual), spin);
+        entries.append({spin, &value});
+        if (address == focusedAddress) focused = spin;
+    };
+    const auto turns = [this](int value) {
+        return m_snapshot.valid ? QString::number(value) : QStringLiteral("—");
+    };
+    add(taps, QStringLiteral("V8"), QStringLiteral("最大档"), turns(m_snapshot.winding.hvTurnsMax), working.maxTap);
+    add(taps, QStringLiteral("AA8"), QStringLiteral("最小档"), turns(m_snapshot.winding.hvTurnsMin), working.minTap);
+    taps->addRow(QStringLiteral("额定匝数"), new QLabel(turns(m_snapshot.winding.hvTurnsRated), &dialog));
+    for (int i = 0; i < 5; ++i) {
+        const auto label = QStringLiteral("第 %1 道").arg(i + 1);
+        add(hv, windingTrimAddresses[2 + i], label, turns(m_snapshot.winding.ductLayerIdx[i]), working.hvDuctLayers[i]);
+        add(lv, windingTrimAddresses[7 + i], label, detail(windingTrimAddresses[7 + i]), working.lvDuctTurns[i]);
+    }
+    lv->addRow(QStringLiteral("最后一段匝数"), new QLabel(detail(QStringLiteral("AK10")), &dialog));
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Cancel
+                                          | QDialogButtonBox::RestoreDefaults, &dialog);
+    buttons->button(QDialogButtonBox::Apply)->setText(QStringLiteral("应用并重算"));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    buttons->button(QDialogButtonBox::RestoreDefaults)->setText(QStringLiteral("全部归零"));
+    layout->addWidget(buttons);
+    connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked, &dialog, [&] {
+        for (const auto &entry : entries) entry.editor->setValue(0);
+    });
+    connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, &dialog, [&] {
+        for (const auto &entry : entries) {
+            if (!entry.editor->hasAcceptableInput()) {
+                entry.editor->setFocus();
+                return;
+            }
+            entry.editor->interpretText();
+            *entry.value = entry.editor->value();
+        }
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (focused) {
+        focused->setFocus();
+        focused->selectAll();
+    }
+    if (dialog.exec() == QDialog::Accepted) {
+        m_windingTrims = working;
+        markPending();
+    }
 }
 
 QString SchemeCalculationSheet::coilSelectionError() const
@@ -1844,25 +2506,28 @@ void SchemeCalculationSheet::refreshSupplementDetails()
     }
     if (m_snapshot.valid && m_snapshot.sheetDetailsSnapshotAvailable
             && m_snapshot.calculationSheetDetails.contains(QStringLiteral("CoreSheetCount1"))) {
-        QString coreHtml=QStringLiteral("<h3>铁芯逐级片数与实际叠厚</h3><p>当前已计算方案的快照；修改参数后需重新计算。统一采用SB20固定默认规则：片宽由当前尺寸查表基数加固定默认偏移求得，片数按固定默认增减量计算；此处仅显示计算快照。第17—20级备用，尚未参与计算。</p><table border='1' cellspacing='0' cellpadding='5'><tr><th>级次</th><th>查表基数(mm)</th><th>固定默认片宽偏移(mm)</th><th>片宽(mm)</th><th>基础片数</th><th>固定默认增减(片)</th><th>实际片数</th><th>实际总叠厚(mm)</th></tr>");
-        for(int i=1;i<=16;++i) {
+        QString coreHtml=QStringLiteral("<h3>铁芯逐级片数与实际叠厚</h3><p>椭圆铁芯按输入直径H12查企业片宽表。各级片宽随查表更新。第%1—%2级预留。</p><table border='1' cellspacing='0' cellpadding='5'><tr><th>级次</th><th>查表片宽(mm)</th><th>采用片宽(mm)</th><th>基础片数</th><th>固定默认增减(片)</th><th>实际片数</th><th>实际总叠厚(mm)</th></tr>")
+            .arg(coreWidthAddresses.size() + 1).arg(ParamTableWidget::displayedCoreStages);
+        for(int i=1;i<=int(coreWidthAddresses.size());++i) {
             if(!m_snapshot.calculationSheetDetails.contains(QStringLiteral("CoreSheetCount%1").arg(i))) continue;
             const auto value=[this,i](const char *prefix){return m_snapshot.calculationSheetDetails.value(QString::fromLatin1(prefix)+QString::number(i)).first;};
             const auto widthText=[this,i](const char *prefix){
                 const auto it=m_snapshot.calculationSheetDetails.constFind(QString::fromLatin1(prefix)+QString::number(i));
                 return it==m_snapshot.calculationSheetDetails.cend()?QStringLiteral("—"):QString::number(it.value().first,'g',15);
             };
-            coreHtml+=QStringLiteral("<tr><td>%1（L%2）</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td><td>%7</td><td>%8</td><td>%9</td></tr>")
-                .arg(i).arg(i+4).arg(widthText("CoreWidthBase")).arg(widthText("CoreWidthOffset"))
+            coreHtml+=QStringLiteral("<tr><td>%1（L%2）</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td><td>%7</td><td>%8</td></tr>")
+                .arg(i).arg(i+4).arg(widthText("CoreWidthBase"))
                 .arg(widthText("CoreFinalWidth")).arg(value("CoreSheetBase"),0,'f',0).arg(value("CoreSheetAdjust"),0,'f',0)
                 .arg(value("CoreSheetCount"),0,'f',0).arg(value("CoreActualStack"),0,'f',4);
         }
-        for(int i=17;i<=20;++i) {
-            const auto key=QStringLiteral("CoreReservedSheetAdjust%1").arg(i);
-            if(!m_snapshot.calculationSheetDetails.contains(key))continue;
-            coreHtml+=QStringLiteral("<tr><td>%1（备用）</td><td>—</td><td>%2</td><td>未启用</td><td>—</td><td>%3</td><td>未启用</td><td>—</td></tr>")
-                .arg(i).arg(m_snapshot.calculationSheetDetails.value(QStringLiteral("CoreReservedWidthOffset%1").arg(i)).first,0,'g',15)
-                .arg(m_snapshot.calculationSheetDetails.value(key).first,0,'f',0);
+        for(int i=int(coreWidthAddresses.size())+1;i<=ParamTableWidget::displayedCoreStages;++i) {
+            const auto reservedValue=[this,i](const QString &prefix) {
+                const auto found=m_snapshot.calculationSheetDetails.constFind(prefix.arg(i));
+                return found==m_snapshot.calculationSheetDetails.cend()
+                    ? QStringLiteral("—") : QString::number(found->first,'g',15);
+            };
+            coreHtml+=QStringLiteral("<tr><td>%1（备用）</td><td>—</td><td>未启用</td><td>—</td><td>%2</td><td>未启用</td><td>—</td></tr>")
+                .arg(i).arg(reservedValue(QStringLiteral("CoreReservedSheetAdjust%1")));
         }
         coreHtml+=QStringLiteral("</table>");
         if(m_snapshot.calculationSheetDetails.contains(QStringLiteral("CoreWeightCenter"))){
@@ -1913,10 +2578,16 @@ bool SchemeCalculationSheet::editorsReady(QString &error) const
         error = QStringLiteral("AN3尚未输入有效值，不能沿用旧标准值；请输入大于0.34的数值。");
         return false;
     }
-    for (auto it = m_editors.constBegin(); it != m_editors.constEnd(); ++it) {
-        auto *spin = qobject_cast<QAbstractSpinBox *>(it.value().data());
+    for (const auto &stop : m_inputOrder) {
+        const auto *edit = qobject_cast<QLineEdit *>(stop.editor.data());
+        if (edit && edit->isEnabled() && edit->property("laminationOverride").toBool()
+                && !edit->text().isEmpty() && !edit->hasAcceptableInput()) {
+            error = edit->accessibleName() + QStringLiteral("：请填有效数值，或清空恢复自动。");
+            return false;
+        }
+        auto *spin = qobject_cast<QAbstractSpinBox *>(stop.editor.data());
         if (spin && spin->isEnabled() && !spin->isHidden() && !spin->hasAcceptableInput()) {
-            error = QStringLiteral("调压数值尚未输入完整或超出范围，请补全后再计算。");
+            error = QStringLiteral("数值尚未输入完整或超出范围，请补全后再计算。");
             return false;
         }
     }
@@ -1926,6 +2597,13 @@ bool SchemeCalculationSheet::editorsReady(QString &error) const
 void SchemeCalculationSheet::showCalculationError(const QString &error)
 {
     if (refreshPartialPreview()) return;
+    const QSignalBlocker blocker(m_results);
+    for (const auto &key : {QStringLiteral("原单\nH16"), QStringLiteral("原单\nM16")}) {
+        for (auto *cell : m_resultBindings.values(key)) {
+            cell->setText(QStringLiteral("待核对"));
+            cell->setToolTip(error);
+        }
+    }
     m_resultStatus->setText(QStringLiteral("自动计算未更新（原结果仅供查看）：") + error);
     updateTankPanel();
     if(m_tankPanel)m_tankPanel->setCalculationStatus(QStringLiteral("自动计算未更新，旧尺寸仅供查看：")+error);
@@ -1955,7 +2633,9 @@ void SchemeCalculationSheet::refreshResult(const CalcResult &result)
             }
         }
     }
-    m_resultStatus->setText(QStringLiteral("原计算单布局　品红色：可输入　浅绿色：下拉选择　白色：只读　已按当前参数自动计算；— 表示该字段未接入，不能用于判定"));
+    refreshDimensionValues();
+    addWindingTrimHints();
+    m_resultStatus->setText(QStringLiteral("已按当前参数自动计算。品红色可输入，浅绿色为下拉。箱沿右键恢复自动，Kx 修改值填 0 恢复自动。"));
     updateTankPanel();
     if(m_tankPanel)m_tankPanel->setCalculationStatus(result.valid?QString():QStringLiteral("尺寸不可用，待重新计算。"));
     fitTankRows();
@@ -1971,7 +2651,7 @@ void SchemeCalculationSheet::loadResult(const CalcResult &result)
     if (refreshPartialPreview()) return;
     m_partialActive = false;
     m_partialStatus.clear();
-    m_resultStatus->setText(result.valid ? QStringLiteral("原计算单布局　品红色：可输入　浅绿色：下拉选择　白色：只读　—：未接入当前方案数据（悬停查看）；其他参数可在顶部查看")
+    m_resultStatus->setText(result.valid ? QStringLiteral("原计算单布局。品红色可输入，浅绿色为下拉。箱沿右键恢复自动，Kx 修改值填 0 恢复自动。")
         : QStringLiteral("计算结果不可用，修改参数后自动计算；品红色单元格可输入"));
     updateTankPanel();
     if(m_tankPanel)m_tankPanel->setCalculationStatus(result.valid?QString():QStringLiteral("尺寸不可用，待重新计算。"));
@@ -2001,7 +2681,20 @@ void SchemeCalculationSheet::setSupplementParametersVisible(bool visible)
 
 void SchemeCalculationSheet::setOutputMode()
 {
+    m_outputMode = true;
     m_inputOrder.clear();
+    if (auto *panel = dynamic_cast<CoreLaminationPanel *>(m_results->cellWidget(laminationDisplayRow, laminationColumn)))
+        panel->setOutputMode();
+    if (auto *structureBar = m_results->cellWidget(3, 5)) {
+        auto *layout = structureBar->layout();
+        for (auto *selector : {m_coreShapeCombo.data(), m_yokeShapeCombo.data()}) {
+            if (!selector || !layout) continue;
+            auto *value = new QLabel(selector->currentText(), structureBar);
+            value->setAlignment(Qt::AlignCenter);
+            delete layout->replaceWidget(selector, value);
+            selector->hide();
+        }
+    }
     // Keep only the worksheet. AN3 and supplement controls belong to editing.
     for (auto *child : findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
         if (child != m_results) child->hide();
@@ -2020,7 +2713,8 @@ void SchemeCalculationSheet::setOutputMode()
             auto *cell = m_results->item(r,c);
             if (auto *widget = m_results->cellWidget(r,c)) {
                 if (widget != m_tankPanel && !widget->property("worksheetLabelBlock").toBool()) {
-                    if (cell) cell->setText(outputWidgetText(widget));
+                    if (cell && !widget->property("dimensionTrim").toBool())
+                        cell->setText(outputWidgetText(widget));
                     widget->hide();
                     m_results->removeCellWidget(r,c);
                 }
@@ -2107,15 +2801,12 @@ bool SchemeCalculationSheet::exportExcel(const QString &path, const CalcInput &i
         const TransformerParams &params, const CalcResult &result, QString &error) const
 {
     QJsonObject cells;
-    const auto address=[](int row,int col) {
-        QString name;for(++col;col>0;col=(col-1)/26)name.prepend(QChar('A'+(col-1)%26));
-        return name+QString::number(row+1);
-    };
     for(const auto &binding:m_bindings) {
         auto *source=m_input->item(binding.row,binding.col);
         auto *widget=m_input->cellWidget(binding.row,binding.col);
+        if (widget && widget->objectName() == QStringLiteral("steelSupplierCombo")) continue;
         if(!widget&&(!source||!(source->flags()&Qt::ItemIsEditable)))continue;
-        cells.insert(address(binding.cell->row(),binding.cell->column()),widget?outputWidgetText(widget):source->text());
+        cells.insert(worksheetAddress(binding.cell->row(),binding.cell->column()),widget?outputWidgetText(widget):source->text());
     }
     cells.insert("H1",input.capacity_kVA);cells.insert("J1",input.hvRated_kV);cells.insert("L1",input.lvRated_kV);
     cells.insert("L3",input.hvTapPlusSteps);
@@ -2124,12 +2815,20 @@ bool SchemeCalculationSheet::exportExcel(const QString &path, const CalcInput &i
     if(modelMatch.hasMatch())cells.insert("F1",modelMatch.captured(1).section(QLatin1Char('-'),0,0));
     cells.insert("AN3",params.nonstandardAn3_pct);
     cells.insert("AM8",input.refFluxDens_T);
-    const QStringList grades={"18SQGD065","20R070","23R080","23RK085","27RK090","27ZH100","30Q120","30Q130"};
+    const QStringList grades=DesignDatabase::enterpriseSteelGrades();
     const QStringList insulation={"ZB-0.3","ZB-0.45","QQ-2","QZB-2/130","QQL-2","ZLB-0.3","ZLB-0.45"};
-    const int steel=grades.indexOf(input.steelGrade.toUpper());
+    const auto exportGrade = [](const QString &grade) {
+        return CalcInput::canonicalSteelGrade(grade);
+    };
+    const int steel=grades.indexOf(exportGrade(input.steelGrade));
     const QString insType=input.resolvedInsulationType();
     const int ins=insType==QStringLiteral("Custom")?7:(insType==QStringLiteral("RoundTable")?2:insulation.indexOf(insType));
     if(steel<0||ins<0||input.coreShape>StructureConfig::Ellipse){error=QStringLiteral("当前牌号、绝缘或心柱不在原Excel模板选项中，不能按其他选项代替导出。");return false;}
+    QJsonObject enterpriseSteel;
+    for (const auto &grade : grades) {
+        const auto row = DesignDatabase::enterpriseSteelData(grade);
+        if (!row.isEmpty()) enterpriseSteel.insert(grade, row);
+    }
     QJsonObject controls{{"C2",input.hvCoilFormIdx},{"U10",1},{"J2",steel+1},
         {"G2",input.hvCopperWire?1:2},{"G9",input.lvCopperFoil?1:2},
         {"N2",input.yokeShape==StructureConfig::TYoke?2:1},
@@ -2137,13 +2836,18 @@ bool SchemeCalculationSheet::exportExcel(const QString &path, const CalcInput &i
         {"U2",params.standardMode==TransformerParams::StandardMode::Custom?2:1},
         {"N9",input.coreShape==StructureConfig::Ellipse?3:(input.coreShape==StructureConfig::Circle?1:2)},
         {"X2",ins+1}};
-    QJsonObject spec{{"cells",cells},{"controls",controls},{"input",SchemeStore::toJson(input)},
+    auto exportInput = SchemeStore::toJson(input);
+    exportInput.insert(QStringLiteral("steelPriceGrade"), exportGrade(input.steelPriceGrade));
+    QJsonObject spec{{"cells",cells},{"controls",controls},{"input",exportInput},
+        {"ellipseCoreWidthTable",DesignDatabase::ellipseCoreWidthTable()},
+        {"enterpriseSteel",enterpriseSteel},
+        {"excelSteelGrades",QJsonArray::fromStringList(grades)},
         {"manualCurrent",params.hasManualNoLoadCurrent()},{"currentStandard",params.noLoadCurrentStd_pct},
         {"wavePitch",input.wavePitch_mm},{"tapMinusSteps",input.hvTapMinusSteps},{"customInsulation",insType==QStringLiteral("Custom")},
         {"insulationIncrement",input.hvWireInsulAdd_mm},
         {"engine",QJsonObject{{"materialCost",result.cost.materialCost},{"noLoadLoss",result.core.noLoadLoss_W},
             {"loadLoss",result.winding.loadLoss_W},{"impedance",result.impedance.impedance_pct}}},
-        {"dataNote",QStringLiteral("查表数据来自计算用数据表.xls。硅钢性能P54采用源数据1.608，原工作簿外链缓存125未沿用。Excel按原表公式重算，程序结果仅供对照。")}};
+        {"dataNote",QStringLiteral("椭圆铁芯片宽按H12查企业表，档间逐级插值后取整。已对应牌号按厂家取工艺系数和默认硅钢单价，工艺系数在容量档边界间插值。厂家选择见本表B28。企业牌号励磁容量按《励磁容量.xlsm》在1.05–1.70 T内线性插值，区间外无数据。")}};
     QTemporaryDir temporary;
     if(!temporary.isValid()){error=QStringLiteral("无法建立导出临时目录");return false;}
     const auto copyResource=[&](const QString &resource,const QString &file){return QFile::copy(resource,temporary.filePath(file));};

@@ -41,6 +41,7 @@ public:
     void showCalculationError(const QString &error);
     bool inputsReady(QString &error) const;
     bool captureCoilForm(CalcInput &input, QString &error) const;
+    void captureManualTrims(CalcInput &input) const;
     void markPending();
     void refreshInputValues();
     QString partialPreviewStatus() const { return m_partialStatus; }
@@ -63,7 +64,12 @@ private:
     };
     QVector<InputStop> m_inputOrder;
     void rebuildSheet();
+    void addDimensionEditors();
+    void refreshDimensionValues();
+    void showWindingTrims(const QString &focusedAddress = {});
+    void addWindingTrimHints();
     void mergeFieldSpace();
+    void installCoreLaminationPanel();
     void fitTankRows();
     void fitColumnsToViewport();
     bool m_columnFitPending = false;
@@ -85,15 +91,19 @@ private:
     void syncAn3Controls();
     CalcResult m_snapshot;
     CalcInput m_previewBaseInput;
+    WindingTrims m_windingTrims;
+    bool m_outputMode = false;
     QString m_partialStatus;
     bool m_partialActive = false;
     QString m_coreShapeName;
     QString m_coolingName;
     QPointer<QComboBox> m_coreShapeCombo;
     QPointer<QComboBox> m_yokeShapeCombo;
+    QPointer<QLabel> m_windingMaterialLabel;
     QPointer<QComboBox> m_tankFormCombo;
     QPointer<QComboBox> m_coilFormCombo;
     QVector<Binding> m_bindings;
+    QVector<QPair<int, int>> m_laminationWidthCells;
     QHash<QObject *, QPointer<QWidget>> m_editors;
     QMultiHash<QString, QTableWidgetItem *> m_resultBindings;
     QPointer<TankDimensionsPanel> m_tankPanel;
